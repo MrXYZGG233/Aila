@@ -3554,6 +3554,223 @@ int main() {
                 Expect(view.roles == 1 && view.finishes == 1 && view.done == 1 && view.content.empty(),
                        "Empty stream did not emit role frame before terminal delta");
             }},
+            {"OpenAI Responses API input translation, output and SSE events", [&] {
+                Json::Value body(Json::objectValue);
+                body["model"] = fixture.settings.modelId;
+                body["instructions"] = "Be brief";
+                body["input"] = "Hello";
+                body["max_output_tokens"] = 16;
+                const auto prep = PrepareResponses(Serialize(body), fixture.tokenizer, fixture.settings);
+                Expect(prep.protocol == ApiProtocol::Responses, "Responses protocol flag missing");
+                Expect(prep.options.generation.maxNewTokens == 16, "max_output_tokens did not map");
+                Expect(prep.chatRequest.messages.size() == 2 &&
+                       prep.chatRequest.messages[0].role == aila::chat::ChatRole::System &&
+                       prep.chatRequest.messages[1].role == aila::chat::ChatRole::User,
+                       "instructions/input did not map to system+user messages");
+
+                ChatOutput out(ChatIdentity{"resp-fixture", fixture.settings.modelId, 1800000000},
+                               prep, fixture.settings.maxOutputBytes);
+                (void)out.PushToken("<think>plan</think>Answer");
+                const auto done = out.Finish(Summary(prep, 3, wire::EndReason::StopToken), false);
+                Expect(!done.failed && done.httpStatus == 200, "Responses Finish failed: " + done.errorSummary);
+                const auto json = Parse(done.json);
+                Expect(json["object"].asString() == "response" && json["id"].asString() == "resp-fixture" &&
+                       json["status"].asString() == "completed", "Responses envelope mismatch");
+                Expect(json["output"].isArray() && json["output"].size() == 2,
+                       "Responses output should include reasoning and message items");
+                Expect(json["output"][0]["type"].asString() == "reasoning" &&
+                       json["output"][1]["type"].asString() == "message" &&
+                       json["output"][1]["content"][0]["type"].asString() == "output_text" &&
+                       json["output"][1]["content"][0]["text"].asString() == "Answer",
+                       "Responses output items mismatch");
+                Expect(json["usage"]["input_tokens"].asUInt64() == prep.promptIds.size() &&
+                       json["usage"]["output_tokens"].asUInt64() == 3,
+                       "Responses usage mismatch");
+
+                Json::Value streamBody = body;
+                streamBody["stream"] = true;
+                const auto sprep = PrepareResponses(Serialize(streamBody), fixture.tokenizer, fixture.settings);
+                ChatOutput sout(ChatIdentity{"resp-fixture", fixture.settings.modelId, 1800000000},
+                                sprep, fixture.settings.maxOutputBytes);
+                std::vector<std::string> frames = sout.Begin();
+                Append(frames, sout.PushToken("Hi"));
+                Append(frames, sout.Finish(Summary(sprep, 1, wire::EndReason::StopToken), false).sseFrames);
+                std::string text;
+                bool sawCreated = false, sawCompleted = false;
+                for (const auto& frame : frames) {
+                    Expect(frame != "data: [DONE]\n\n", "Responses stream must not emit [DONE]");
+                    Expect(frame.rfind("event: ", 0) == 0, "Responses stream frame missing event line");
+                    const auto nl = frame.find('\n');
+                    const auto eventName = frame.substr(7, nl - 7);
+                    const auto dataPrefix = std::string("data: ");
+                    Expect(frame.compare(nl + 1, dataPrefix.size(), dataPrefix) == 0, "Malformed Responses SSE data line");
+                    const auto data = Parse(std::string_view(frame).substr(nl + 1 + dataPrefix.size(),
+                        frame.size() - nl - 1 - dataPrefix.size() - 2));
+                    Expect(data["type"].asString() == eventName, "Responses event/data type mismatch");
+                    if (eventName == "response.created") sawCreated = true;
+                    if (eventName == "response.completed") sawCompleted = true;
+                    if (eventName == "response.output_text.delta") text += data["delta"].asString();
+                }
+                Expect(sawCreated && sawCompleted && text == "Hi",
+                       "Responses stream lifecycle or text delta mismatch: " + text);
+
+                Json::Value toolBody(Json::objectValue);
+                toolBody["model"] = fixture.settings.modelId;
+                toolBody["input"] = Json::arrayValue;
+                Json::Value userItem(Json::objectValue);
+                userItem["role"] = "user";
+                userItem["content"] = "Weather?";
+                toolBody["input"].append(userItem);
+                Json::Value callItem(Json::objectValue);
+                callItem["type"] = "function_call";
+                callItem["call_id"] = "call_1";
+                callItem["name"] = "weather";
+                callItem["arguments"] = "{\"city\":\"Paris\"}";
+                toolBody["input"].append(callItem);
+                Json::Value outputItem(Json::objectValue);
+                outputItem["type"] = "function_call_output";
+                outputItem["call_id"] = "call_1";
+                outputItem["output"] = "sunny";
+                toolBody["input"].append(outputItem);
+                Json::Value tool(Json::objectValue);
+                tool["type"] = "function";
+                tool["name"] = "weather";
+                tool["parameters"]["type"] = "object";
+                tool["parameters"]["properties"]["city"]["type"] = "string";
+                toolBody["tools"].append(tool);
+                const auto tprep = PrepareResponses(Serialize(toolBody), fixture.tokenizer, fixture.settings);
+                Expect(tprep.chatRequest.tools.size() == 1 && tprep.chatRequest.tools[0].name == "weather",
+                       "Responses flat function tool did not map");
+                Expect(tprep.chatRequest.messages.size() == 3 &&
+                       tprep.chatRequest.messages[1].role == aila::chat::ChatRole::Assistant &&
+                       tprep.chatRequest.messages[1].tool_calls.size() == 1 &&
+                       tprep.chatRequest.messages[2].role == aila::chat::ChatRole::Tool,
+                       "Responses function_call history did not map");
+
+                Json::Value missing(Json::objectValue);
+                missing["model"] = fixture.settings.modelId;
+                ExpectError([&] { (void)PrepareResponses(Serialize(missing), fixture.tokenizer, fixture.settings); },
+                            400, "invalid_parameter", "input");
+            }},
+            {"Anthropic Messages API input translation, output and SSE events", [&] {
+                Json::Value body(Json::objectValue);
+                body["model"] = fixture.settings.modelId;
+                body["max_tokens"] = 16;
+                body["system"] = "System prompt";
+                Json::Value user(Json::objectValue);
+                user["role"] = "user";
+                user["content"] = Json::arrayValue;
+                Json::Value textBlock(Json::objectValue);
+                textBlock["type"] = "text";
+                textBlock["text"] = "Hi";
+                user["content"].append(textBlock);
+                body["messages"].append(user);
+                Json::Value tool(Json::objectValue);
+                tool["name"] = "weather";
+                tool["description"] = "Weather lookup";
+                tool["input_schema"]["type"] = "object";
+                tool["input_schema"]["properties"]["city"]["type"] = "string";
+                body["tools"].append(tool);
+                const auto prep = PrepareMessages(Serialize(body), fixture.tokenizer, fixture.settings);
+                Expect(prep.protocol == ApiProtocol::Messages, "Messages protocol flag missing");
+                Expect(prep.chatRequest.messages.size() == 2 &&
+                       prep.chatRequest.messages[0].role == aila::chat::ChatRole::System &&
+                       prep.chatRequest.messages[1].role == aila::chat::ChatRole::User,
+                       "Anthropic system/user message did not map");
+                Expect(prep.chatRequest.tools.size() == 1 && prep.chatRequest.tools[0].name == "weather",
+                       "Anthropic tool did not map");
+
+                ChatOutput out(ChatIdentity{"msg-fixture", fixture.settings.modelId, 1800000000},
+                               prep, fixture.settings.maxOutputBytes);
+                (void)out.PushToken("<tool_call><function=weather><parameter=city>Paris</parameter></function></tool_call>");
+                const auto done = out.Finish(Summary(prep, 4, wire::EndReason::StopToken), false);
+                Expect(!done.failed && done.httpStatus == 200, "Messages Finish failed: " + done.errorSummary);
+                const auto json = Parse(done.json);
+                Expect(json["type"].asString() == "message" && json["role"].asString() == "assistant" &&
+                       json["stop_reason"].asString() == "tool_use", "Anthropic envelope/stop_reason mismatch");
+                bool sawToolUse = false;
+                for (const auto& block : json["content"]) {
+                    if (block["type"].asString() == "tool_use") {
+                        sawToolUse = block["name"].asString() == "weather" &&
+                            block["input"]["city"].asString() == "Paris";
+                    }
+                }
+                Expect(sawToolUse, "Anthropic tool_use content block mismatch");
+                Expect(json["usage"]["input_tokens"].asUInt64() == prep.promptIds.size() &&
+                       json["usage"]["output_tokens"].asUInt64() == 4,
+                       "Anthropic usage mismatch");
+
+                Json::Value streamBody = body;
+                streamBody["stream"] = true;
+                streamBody.removeMember("tools");
+                const auto sprep = PrepareMessages(Serialize(streamBody), fixture.tokenizer, fixture.settings);
+                ChatOutput sout(ChatIdentity{"msg-fixture", fixture.settings.modelId, 1800000000},
+                                sprep, fixture.settings.maxOutputBytes);
+                std::vector<std::string> frames = sout.Begin();
+                Append(frames, sout.PushToken("Hel"));
+                Append(frames, sout.PushToken("lo"));
+                Append(frames, sout.Finish(Summary(sprep, 2, wire::EndReason::StopToken), false).sseFrames);
+                std::string text;
+                bool sawStart = false, sawStop = false, sawMessageDelta = false;
+                for (const auto& frame : frames) {
+                    Expect(frame != "data: [DONE]\n\n", "Anthropic stream must not emit [DONE]");
+                    Expect(frame.rfind("event: ", 0) == 0, "Anthropic stream frame missing event line");
+                    const auto nl = frame.find('\n');
+                    const auto eventName = frame.substr(7, nl - 7);
+                    const auto dataPrefix = std::string("data: ");
+                    Expect(frame.compare(nl + 1, dataPrefix.size(), dataPrefix) == 0, "Malformed Anthropic SSE data line");
+                    const auto data = Parse(std::string_view(frame).substr(nl + 1 + dataPrefix.size(),
+                        frame.size() - nl - 1 - dataPrefix.size() - 2));
+                    Expect(data["type"].asString() == eventName, "Anthropic event/data type mismatch");
+                    if (eventName == "message_start") sawStart = true;
+                    if (eventName == "content_block_delta" && data["delta"]["type"].asString() == "text_delta") {
+                        text += data["delta"]["text"].asString();
+                    }
+                    if (eventName == "message_delta") {
+                        sawMessageDelta = data["delta"]["stop_reason"].asString() == "end_turn";
+                    }
+                    if (eventName == "message_stop") sawStop = true;
+                }
+                Expect(sawStart && sawStop && sawMessageDelta && text == "Hello",
+                       "Anthropic stream lifecycle or text delta mismatch: " + text);
+
+                Json::Value history(Json::objectValue);
+                history["model"] = fixture.settings.modelId;
+                history["max_tokens"] = 8;
+                Json::Value assistant(Json::objectValue);
+                assistant["role"] = "assistant";
+                Json::Value useBlock(Json::objectValue);
+                useBlock["type"] = "tool_use";
+                useBlock["id"] = "toolu_1";
+                useBlock["name"] = "weather";
+                useBlock["input"]["city"] = "Paris";
+                assistant["content"].append(useBlock);
+                history["messages"].append(assistant);
+                Json::Value resultUser(Json::objectValue);
+                resultUser["role"] = "user";
+                Json::Value resultBlock(Json::objectValue);
+                resultBlock["type"] = "tool_result";
+                resultBlock["tool_use_id"] = "toolu_1";
+                resultBlock["content"] = "sunny";
+                resultUser["content"].append(resultBlock);
+                history["messages"].append(resultUser);
+                const auto hprep = PrepareMessages(Serialize(history), fixture.tokenizer, fixture.settings);
+                Expect(hprep.chatRequest.messages.size() == 2 &&
+                       hprep.chatRequest.messages[0].role == aila::chat::ChatRole::Assistant &&
+                       hprep.chatRequest.messages[0].tool_calls.size() == 1 &&
+                       hprep.chatRequest.messages[1].role == aila::chat::ChatRole::Tool &&
+                       hprep.chatRequest.messages[1].tool_call_id == "toolu_1",
+                       "Anthropic tool_use/tool_result history did not map");
+
+                Json::Value missing = body;
+                missing.removeMember("max_tokens");
+                ExpectError([&] { (void)PrepareMessages(Serialize(missing), fixture.tokenizer, fixture.settings); },
+                            400, "invalid_parameter", "max_tokens");
+                const auto anthropicError = Parse(ApiError(400, "invalid_parameter", "bad").ToJson(ApiProtocol::Messages));
+                Expect(anthropicError["type"].asString() == "error" &&
+                       anthropicError["error"]["type"].asString() == "invalid_request_error",
+                       "Anthropic error envelope mismatch");
+            }},
             {"server_json_strict_parsing_and_serialization", [&] {
                 // ScalarLength & ValidUtf8
                 Expect(ScalarLength("a", 0) == 1, "ASCII scalar length must be 1");

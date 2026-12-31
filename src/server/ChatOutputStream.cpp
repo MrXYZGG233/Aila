@@ -112,20 +112,24 @@ public:
     explicit StopMatcher(std::vector<std::string> stops) : stops_(std::move(stops)) {}
 
     bool Matched() const noexcept { return matched_; }
+    const std::string& MatchedSequence() const noexcept { return matchedSequence_; }
 
     std::string Push(std::string_view text) {
         if (stops_.empty()) return std::string(text);
         if (matched_ || text.empty()) return {};
         buffer_.append(text.data(), text.size());
         size_t earliestPos = std::string::npos;
+        const std::string* earliestStop = nullptr;
         for (const auto& stop : stops_) {
             const size_t pos = buffer_.find(stop);
             if (pos != std::string::npos && (earliestPos == std::string::npos || pos < earliestPos)) {
                 earliestPos = pos;
+                earliestStop = &stop;
             }
         }
         if (earliestPos != std::string::npos) {
             matched_ = true;
+            if (earliestStop) matchedSequence_ = *earliestStop;
             std::string prefix = buffer_.substr(0, earliestPos);
             buffer_.clear();
             return prefix;
@@ -161,6 +165,7 @@ private:
     std::vector<std::string> stops_;
     std::string buffer_;
     bool matched_ = false;
+    std::string matchedSequence_;
 };
 
 ApiError CompletionError(const wire::Summary& summary, bool localFailure) {
@@ -230,7 +235,49 @@ struct ChatOutput::State {
         }
     };
 
+    struct ResponsesToolStreamState {
+        bool started = false;
+        bool open = false;
+        int outputIndex = -1;
+        std::string itemId;
+        std::string callId;
+        std::string name;
+        std::string arguments;
+    };
+
+    struct ResponsesStreamState {
+        bool created = false;
+        uint64_t sequence = 0;
+        int nextOutputIndex = 0;
+        int reasoningOutputIndex = -1;
+        bool reasoningOpen = false;
+        bool reasoningDone = false;
+        std::string reasoningItemId;
+        int messageOutputIndex = -1;
+        bool messageOpen = false;
+        bool messageDone = false;
+        std::string messageItemId;
+        std::unordered_map<int, ResponsesToolStreamState> tools;
+    };
+
+    struct AnthropicToolStreamState {
+        int blockIndex = -1;
+        std::string callId;
+        std::string name;
+    };
+
+    struct AnthropicStreamState {
+        bool started = false;
+        int nextBlockIndex = 0;
+        int activeBlockIndex = -1;
+        enum class ActiveKind { None, Thinking, Text, Tool };
+        ActiveKind activeKind = ActiveKind::None;
+        int activeToolCallIndex = -1;
+        std::unordered_map<int, AnthropicToolStreamState> tools;
+    };
+
     ChatIdentity identity;
+    ApiProtocol protocol;
     bool stream;
     bool includeUsage;
     bool startsInReasoning;
@@ -260,6 +307,8 @@ struct ChatOutput::State {
     std::optional<ApiError> failure;
     chat::StructuredStreamParser parser;
     StopMatcher stopMatcher;
+    ResponsesStreamState responsesStream;
+    AnthropicStreamState anthropicStream;
     bool explicitTokenMode = false;
     uint64_t reasoningTokens = 0;
     std::string pendingUtf8;
@@ -272,13 +321,14 @@ struct ChatOutput::State {
     ChatCompletion finalResult;
 
     State(ChatIdentity value, const PreparedChat& prepared, size_t limit)
-        : identity(std::move(value)), stream(prepared.stream), includeUsage(prepared.includeUsage),
-          startsInReasoning(!prepared.isTextCompletion && prepared.startsInReasoning),
+        : identity(std::move(value)), protocol(prepared.protocol), stream(prepared.stream),
+          includeUsage(prepared.includeUsage),
+          startsInReasoning(prepared.protocol != ApiProtocol::TextCompletions && !prepared.isTextCompletion && prepared.startsInReasoning),
           workerTokenized(prepared.workerTokenized),
           promptTokens(prepared.promptIds.size()),
           cachedPromptTokens(prepared.cachedPromptTokens),
           maxGenerated(prepared.options.generation.maxNewTokens), maximum(limit), normalLimit(limit - kErrorReserveBytes),
-          isTextCompletion(prepared.isTextCompletion),
+          isTextCompletion(prepared.isTextCompletion || prepared.protocol == ApiProtocol::TextCompletions),
           echoPrompt(prepared.echoPrompt),
           rawPromptText(prepared.rawPromptText),
           extractTools(!prepared.isTextCompletion && !prepared.chatRequest.tools.empty() &&
@@ -419,6 +469,14 @@ struct ChatOutput::State {
 
     void AddSimpleDelta(std::string_view field, std::string_view text, std::vector<std::string>& frames) {
         if (!stream) return;
+        if (protocol == ApiProtocol::Responses) {
+            EmitResponsesTextDelta(field, text, frames);
+            return;
+        }
+        if (protocol == ApiProtocol::Messages) {
+            EmitAnthropicTextDelta(field, text, frames);
+            return;
+        }
         static constexpr std::string_view kPrefix = "data: {\"choices\":[{\"delta\":{";
         const bool emitRole = !roleEmitted;
         if (emitRole) roleEmitted = true;
@@ -440,6 +498,10 @@ struct ChatOutput::State {
 
     void AddDelta(Json::Value delta, std::vector<std::string>& frames, const char* finishReason = nullptr) {
         if (!stream) return;
+        if (IsAlternateProtocol()) {
+            if (delta.isMember("tool_calls")) EmitAlternateToolDelta(delta, frames);
+            return;
+        }
         if (!roleEmitted) {
             if (finishReason) {
                 Json::Value roleDelta(Json::objectValue);
@@ -461,10 +523,507 @@ struct ChatOutput::State {
         AddFrame(value, frames);
     }
 
+    bool IsAlternateProtocol() const noexcept {
+        return protocol == ApiProtocol::Responses || protocol == ApiProtocol::Messages;
+    }
+
+    void AddEventFrame(const char* eventName, const Json::Value& data, std::vector<std::string>& frames) {
+        std::string frame;
+        frame.reserve(16 + std::strlen(eventName) + 16);
+        frame.append("event: ");
+        frame.append(eventName);
+        frame.append("\ndata: ");
+        frame.append(JsonText(data));
+        frame.append("\n\n");
+        AddRawFrame(std::move(frame), frames);
+    }
+
+    void AddResponsesEvent(const char* type, Json::Value payload, std::vector<std::string>& frames) {
+        payload["type"] = type;
+        payload["sequence_number"] = Json::UInt64(responsesStream.sequence++);
+        AddEventFrame(type, payload, frames);
+    }
+
+    void AddAnthropicEvent(const char* type, Json::Value payload, std::vector<std::string>& frames) {
+        payload["type"] = type;
+        AddEventFrame(type, payload, frames);
+    }
+
+    std::string ResponsesItemId(const char* prefix, int index) const {
+        return std::string(prefix) + identity.id + "_" + std::to_string(index);
+    }
+
+    Json::Value ParseToolArgumentsObject(const std::string& arguments) const {
+        Json::CharReaderBuilder builder;
+        const std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+        Json::Value parsed;
+        std::string err;
+        if (!arguments.empty() &&
+            reader->parse(arguments.data(), arguments.data() + arguments.size(), &parsed, &err) &&
+            parsed.isObject()) {
+            return parsed;
+        }
+        return Json::Value(Json::objectValue);
+    }
+
+    Json::Value BuildResponsesResponse(uint64_t prompt, uint64_t generated, uint64_t cached,
+                                       uint64_t reasoningTokens, const std::string& reason,
+                                       bool inProgress) const {
+        Json::Value response(Json::objectValue);
+        response["id"] = identity.id;
+        response["object"] = "response";
+        response["created_at"] = Json::Int64(identity.createdUnixSeconds);
+        const bool incomplete = !inProgress && reason == "length";
+        response["status"] = inProgress ? "in_progress" : (incomplete ? "incomplete" : "completed");
+        response["error"] = Json::nullValue;
+        if (incomplete) {
+            response["incomplete_details"]["reason"] = "max_output_tokens";
+        } else {
+            response["incomplete_details"] = Json::nullValue;
+        }
+        response["instructions"] = Json::nullValue;
+        response["model"] = identity.model;
+        response["parallel_tool_calls"] = parallelToolCalls;
+        response["previous_response_id"] = Json::nullValue;
+        response["store"] = false;
+        response["truncation"] = "disabled";
+        response["output"] = Json::arrayValue;
+        if (inProgress) {
+            response["usage"] = Json::nullValue;
+            return response;
+        }
+        if (!reasoning.empty()) {
+            Json::Value item(Json::objectValue);
+            item["id"] = "rs_" + identity.id + "_0";
+            item["type"] = "reasoning";
+            item["status"] = "completed";
+            Json::Value summary(Json::arrayValue);
+            Json::Value part(Json::objectValue);
+            part["type"] = "summary_text";
+            part["text"] = reasoning;
+            summary.append(std::move(part));
+            item["summary"] = std::move(summary);
+            response["output"].append(std::move(item));
+        }
+        if (!content.empty() || (toolCalls.empty() && reasoning.empty())) {
+            Json::Value item(Json::objectValue);
+            item["id"] = "msg_" + identity.id + "_0";
+            item["type"] = "message";
+            item["status"] = "completed";
+            item["role"] = "assistant";
+            Json::Value contentArray(Json::arrayValue);
+            Json::Value textPart(Json::objectValue);
+            textPart["type"] = "output_text";
+            textPart["text"] = content;
+            textPart["annotations"] = Json::arrayValue;
+            contentArray.append(std::move(textPart));
+            item["content"] = std::move(contentArray);
+            response["output"].append(std::move(item));
+        }
+        for (Json::ArrayIndex i = 0; i < toolCalls.size(); ++i) {
+            const auto& call = toolCalls[i];
+            Json::Value item(Json::objectValue);
+            item["id"] = "fc_" + identity.id + "_" + std::to_string(i);
+            item["type"] = "function_call";
+            item["status"] = "completed";
+            item["call_id"] = call["id"];
+            item["name"] = call["function"]["name"];
+            item["arguments"] = call["function"]["arguments"];
+            response["output"].append(std::move(item));
+        }
+        Json::Value usage(Json::objectValue);
+        usage["input_tokens"] = Json::UInt64(prompt);
+        usage["input_tokens_details"]["cached_tokens"] = Json::UInt64(cached);
+        usage["output_tokens"] = Json::UInt64(generated);
+        usage["output_tokens_details"]["reasoning_tokens"] = Json::UInt64(reasoningTokens);
+        usage["total_tokens"] = Json::UInt64(prompt + generated);
+        response["usage"] = std::move(usage);
+        return response;
+    }
+
+    std::string MessagesStopReason(const std::string& reason) const {
+        if (reason == "length") return "max_tokens";
+        if (stopMatcher.Matched()) return "stop_sequence";
+        if (!toolCalls.empty()) return "tool_use";
+        return "end_turn";
+    }
+
+    Json::Value BuildMessagesResponse(uint64_t prompt, uint64_t generated, uint64_t cached,
+                                      const std::string& reason) const {
+        Json::Value response(Json::objectValue);
+        response["id"] = identity.id;
+        response["type"] = "message";
+        response["role"] = "assistant";
+        response["model"] = identity.model;
+        response["content"] = Json::arrayValue;
+        if (!reasoning.empty()) {
+            Json::Value block(Json::objectValue);
+            block["type"] = "thinking";
+            block["thinking"] = reasoning;
+            block["signature"] = "";
+            response["content"].append(std::move(block));
+        }
+        if (!content.empty() || (toolCalls.empty() && reasoning.empty())) {
+            Json::Value block(Json::objectValue);
+            block["type"] = "text";
+            block["text"] = content;
+            response["content"].append(std::move(block));
+        }
+        for (Json::ArrayIndex i = 0; i < toolCalls.size(); ++i) {
+            const auto& call = toolCalls[i];
+            Json::Value block(Json::objectValue);
+            block["type"] = "tool_use";
+            block["id"] = call["id"];
+            block["name"] = call["function"]["name"];
+            block["input"] = ParseToolArgumentsObject(call["function"]["arguments"].asString());
+            response["content"].append(std::move(block));
+        }
+        const auto stopReason = MessagesStopReason(reason);
+        response["stop_reason"] = stopReason;
+        if (stopReason == "stop_sequence") {
+            response["stop_sequence"] = stopMatcher.MatchedSequence();
+        } else {
+            response["stop_sequence"] = Json::nullValue;
+        }
+        Json::Value usage(Json::objectValue);
+        usage["input_tokens"] = Json::UInt64(prompt);
+        usage["output_tokens"] = Json::UInt64(generated);
+        if (cached > 0) usage["cache_read_input_tokens"] = Json::UInt64(cached);
+        response["usage"] = std::move(usage);
+        return response;
+    }
+
+    void CloseResponsesReasoning(std::vector<std::string>& frames) {
+        if (!responsesStream.reasoningOpen) return;
+        Json::Value done;
+        done["item_id"] = responsesStream.reasoningItemId;
+        done["output_index"] = responsesStream.reasoningOutputIndex;
+        done["summary_index"] = 0;
+        done["text"] = reasoning;
+        AddResponsesEvent("response.reasoning_summary_text.done", done, frames);
+        Json::Value partDone;
+        partDone["item_id"] = responsesStream.reasoningItemId;
+        partDone["output_index"] = responsesStream.reasoningOutputIndex;
+        partDone["summary_index"] = 0;
+        partDone["part"]["type"] = "summary_text";
+        partDone["part"]["text"] = reasoning;
+        AddResponsesEvent("response.reasoning_summary_part.done", partDone, frames);
+        Json::Value item(Json::objectValue);
+        item["id"] = responsesStream.reasoningItemId;
+        item["type"] = "reasoning";
+        item["status"] = "completed";
+        Json::Value summary(Json::arrayValue);
+        Json::Value part(Json::objectValue);
+        part["type"] = "summary_text";
+        part["text"] = reasoning;
+        summary.append(std::move(part));
+        item["summary"] = std::move(summary);
+        Json::Value itemDone;
+        itemDone["output_index"] = responsesStream.reasoningOutputIndex;
+        itemDone["item"] = std::move(item);
+        AddResponsesEvent("response.output_item.done", itemDone, frames);
+        responsesStream.reasoningOpen = false;
+        responsesStream.reasoningDone = true;
+    }
+
+    void CloseResponsesMessage(std::vector<std::string>& frames) {
+        if (!responsesStream.messageOpen) return;
+        Json::Value done;
+        done["item_id"] = responsesStream.messageItemId;
+        done["output_index"] = responsesStream.messageOutputIndex;
+        done["content_index"] = 0;
+        done["text"] = content;
+        done["logprobs"] = Json::arrayValue;
+        AddResponsesEvent("response.output_text.done", done, frames);
+        Json::Value part(Json::objectValue);
+        part["type"] = "output_text";
+        part["text"] = content;
+        part["annotations"] = Json::arrayValue;
+        Json::Value partDone;
+        partDone["item_id"] = responsesStream.messageItemId;
+        partDone["output_index"] = responsesStream.messageOutputIndex;
+        partDone["content_index"] = 0;
+        partDone["part"] = part;
+        AddResponsesEvent("response.content_part.done", partDone, frames);
+        Json::Value item(Json::objectValue);
+        item["id"] = responsesStream.messageItemId;
+        item["type"] = "message";
+        item["status"] = "completed";
+        item["role"] = "assistant";
+        Json::Value arr(Json::arrayValue);
+        arr.append(std::move(part));
+        item["content"] = std::move(arr);
+        Json::Value itemDone;
+        itemDone["output_index"] = responsesStream.messageOutputIndex;
+        itemDone["item"] = std::move(item);
+        AddResponsesEvent("response.output_item.done", itemDone, frames);
+        responsesStream.messageOpen = false;
+        responsesStream.messageDone = true;
+    }
+
+    void CloseResponsesTool(int callIndex, std::vector<std::string>& frames) {
+        auto it = responsesStream.tools.find(callIndex);
+        if (it == responsesStream.tools.end() || !it->second.open) return;
+        auto& tool = it->second;
+        Json::Value done;
+        done["item_id"] = tool.itemId;
+        done["output_index"] = tool.outputIndex;
+        done["arguments"] = tool.arguments;
+        done["name"] = tool.name;
+        AddResponsesEvent("response.function_call_arguments.done", done, frames);
+        Json::Value item(Json::objectValue);
+        item["id"] = tool.itemId;
+        item["type"] = "function_call";
+        item["status"] = "completed";
+        item["call_id"] = tool.callId;
+        item["name"] = tool.name;
+        item["arguments"] = tool.arguments;
+        Json::Value itemDone;
+        itemDone["output_index"] = tool.outputIndex;
+        itemDone["item"] = std::move(item);
+        AddResponsesEvent("response.output_item.done", itemDone, frames);
+        tool.open = false;
+    }
+
+    void EmitResponsesTextDelta(std::string_view field, std::string_view text,
+                                std::vector<std::string>& frames) {
+        if (field == "reasoning_content") {
+            CloseResponsesMessage(frames);
+            if (!responsesStream.reasoningOpen && !responsesStream.reasoningDone) {
+                auto index = responsesStream.nextOutputIndex++;
+                responsesStream.reasoningOutputIndex = index;
+                responsesStream.reasoningItemId = ResponsesItemId("rs_", 0);
+                Json::Value item(Json::objectValue);
+                item["id"] = responsesStream.reasoningItemId;
+                item["type"] = "reasoning";
+                item["status"] = "in_progress";
+                item["summary"] = Json::arrayValue;
+                Json::Value added;
+                added["output_index"] = index;
+                added["item"] = std::move(item);
+                AddResponsesEvent("response.output_item.added", added, frames);
+                Json::Value partAdded;
+                partAdded["item_id"] = responsesStream.reasoningItemId;
+                partAdded["output_index"] = index;
+                partAdded["summary_index"] = 0;
+                partAdded["part"]["type"] = "summary_text";
+                partAdded["part"]["text"] = "";
+                AddResponsesEvent("response.reasoning_summary_part.added", partAdded, frames);
+                responsesStream.reasoningOpen = true;
+            }
+            if (responsesStream.reasoningOpen) {
+                Json::Value delta;
+                delta["item_id"] = responsesStream.reasoningItemId;
+                delta["output_index"] = responsesStream.reasoningOutputIndex;
+                delta["summary_index"] = 0;
+                delta["delta"] = std::string(text);
+                AddResponsesEvent("response.reasoning_summary_text.delta", delta, frames);
+            }
+            return;
+        }
+        CloseResponsesReasoning(frames);
+        if (!responsesStream.messageOpen && !responsesStream.messageDone) {
+            auto index = responsesStream.nextOutputIndex++;
+            responsesStream.messageOutputIndex = index;
+            responsesStream.messageItemId = ResponsesItemId("msg_", 0);
+            Json::Value item(Json::objectValue);
+            item["id"] = responsesStream.messageItemId;
+            item["type"] = "message";
+            item["status"] = "in_progress";
+            item["role"] = "assistant";
+            item["content"] = Json::arrayValue;
+            Json::Value added;
+            added["output_index"] = index;
+            added["item"] = std::move(item);
+            AddResponsesEvent("response.output_item.added", added, frames);
+            Json::Value partAdded;
+            partAdded["item_id"] = responsesStream.messageItemId;
+            partAdded["output_index"] = index;
+            partAdded["content_index"] = 0;
+            partAdded["part"]["type"] = "output_text";
+            partAdded["part"]["text"] = "";
+            partAdded["part"]["annotations"] = Json::arrayValue;
+            AddResponsesEvent("response.content_part.added", partAdded, frames);
+            responsesStream.messageOpen = true;
+        }
+        if (responsesStream.messageOpen) {
+            Json::Value delta;
+            delta["item_id"] = responsesStream.messageItemId;
+            delta["output_index"] = responsesStream.messageOutputIndex;
+            delta["content_index"] = 0;
+            delta["delta"] = std::string(text);
+            delta["logprobs"] = Json::arrayValue;
+            AddResponsesEvent("response.output_text.delta", delta, frames);
+        }
+    }
+
+    void CloseAnthropicActiveBlock(std::vector<std::string>& frames) {
+        if (anthropicStream.activeBlockIndex < 0) return;
+        Json::Value stop;
+        stop["index"] = anthropicStream.activeBlockIndex;
+        AddAnthropicEvent("content_block_stop", stop, frames);
+        anthropicStream.activeBlockIndex = -1;
+        anthropicStream.activeKind = AnthropicStreamState::ActiveKind::None;
+        anthropicStream.activeToolCallIndex = -1;
+    }
+
+    void EmitAnthropicTextDelta(std::string_view field, std::string_view text,
+                                std::vector<std::string>& frames) {
+        const bool isReasoning = field == "reasoning_content";
+        const auto wanted = isReasoning
+            ? AnthropicStreamState::ActiveKind::Thinking
+            : AnthropicStreamState::ActiveKind::Text;
+        if (anthropicStream.activeKind != wanted) {
+            CloseAnthropicActiveBlock(frames);
+            const int index = anthropicStream.nextBlockIndex++;
+            Json::Value block(Json::objectValue);
+            block["type"] = isReasoning ? "thinking" : "text";
+            if (isReasoning) block["thinking"] = "";
+            else block["text"] = "";
+            Json::Value start;
+            start["index"] = index;
+            start["content_block"] = std::move(block);
+            AddAnthropicEvent("content_block_start", start, frames);
+            anthropicStream.activeBlockIndex = index;
+            anthropicStream.activeKind = wanted;
+        }
+        Json::Value delta;
+        delta["index"] = anthropicStream.activeBlockIndex;
+        if (isReasoning) {
+            delta["delta"]["type"] = "thinking_delta";
+            delta["delta"]["thinking"] = std::string(text);
+        } else {
+            delta["delta"]["type"] = "text_delta";
+            delta["delta"]["text"] = std::string(text);
+        }
+        AddAnthropicEvent("content_block_delta", delta, frames);
+    }
+
+    void EmitAlternateToolDelta(const Json::Value& delta, std::vector<std::string>& frames) {
+        const auto& calls = delta["tool_calls"];
+        if (!calls.isArray()) return;
+        for (Json::ArrayIndex i = 0; i < calls.size(); ++i) {
+            const auto& call = calls[i];
+            const int callIndex = call["index"].asInt();
+            const std::string arguments = (call.isMember("function") && call["function"].isMember("arguments") &&
+                call["function"]["arguments"].isString())
+                ? call["function"]["arguments"].asString() : std::string{};
+            if (protocol == ApiProtocol::Responses) {
+                auto& tool = responsesStream.tools[callIndex];
+                if (!tool.started) {
+                    CloseResponsesReasoning(frames);
+                    CloseResponsesMessage(frames);
+                    tool.started = true;
+                    tool.open = true;
+                    tool.outputIndex = responsesStream.nextOutputIndex++;
+                    tool.itemId = "fc_" + identity.id + "_" + std::to_string(callIndex);
+                    tool.callId = (call.isMember("id") && call["id"].isString())
+                        ? call["id"].asString()
+                        : ("call_" + identity.id + "_" + std::to_string(callIndex));
+                    tool.name = (call.isMember("function") && call["function"].isMember("name") &&
+                                 call["function"]["name"].isString())
+                        ? call["function"]["name"].asString() : std::string{};
+                    Json::Value item(Json::objectValue);
+                    item["id"] = tool.itemId;
+                    item["type"] = "function_call";
+                    item["status"] = "in_progress";
+                    item["call_id"] = tool.callId;
+                    item["name"] = tool.name;
+                    item["arguments"] = "";
+                    Json::Value added;
+                    added["output_index"] = tool.outputIndex;
+                    added["item"] = std::move(item);
+                    AddResponsesEvent("response.output_item.added", added, frames);
+                } else if (tool.name.empty() && call.isMember("function") &&
+                           call["function"].isMember("name") && call["function"]["name"].isString()) {
+                    tool.name = call["function"]["name"].asString();
+                }
+                if (!arguments.empty()) {
+                    tool.arguments += arguments;
+                    Json::Value deltaEvent;
+                    deltaEvent["item_id"] = tool.itemId;
+                    deltaEvent["output_index"] = tool.outputIndex;
+                    deltaEvent["delta"] = arguments;
+                    AddResponsesEvent("response.function_call_arguments.delta", deltaEvent, frames);
+                }
+                continue;
+            }
+            if (protocol != ApiProtocol::Messages) continue;
+            if (anthropicStream.activeKind != AnthropicStreamState::ActiveKind::Tool ||
+                anthropicStream.activeToolCallIndex != callIndex) {
+                CloseAnthropicActiveBlock(frames);
+                auto& tool = anthropicStream.tools[callIndex];
+                tool.blockIndex = anthropicStream.nextBlockIndex++;
+                tool.callId = (call.isMember("id") && call["id"].isString())
+                    ? call["id"].asString()
+                    : ("toolu_" + identity.id + "_" + std::to_string(callIndex));
+                tool.name = (call.isMember("function") && call["function"].isMember("name") &&
+                             call["function"]["name"].isString())
+                    ? call["function"]["name"].asString() : std::string{};
+                Json::Value block(Json::objectValue);
+                block["type"] = "tool_use";
+                block["id"] = tool.callId;
+                block["name"] = tool.name;
+                block["input"] = Json::Value(Json::objectValue);
+                Json::Value start;
+                start["index"] = tool.blockIndex;
+                start["content_block"] = std::move(block);
+                AddAnthropicEvent("content_block_start", start, frames);
+                anthropicStream.activeBlockIndex = tool.blockIndex;
+                anthropicStream.activeKind = AnthropicStreamState::ActiveKind::Tool;
+                anthropicStream.activeToolCallIndex = callIndex;
+            }
+            if (!arguments.empty()) {
+                Json::Value deltaEvent;
+                deltaEvent["index"] = anthropicStream.activeBlockIndex;
+                deltaEvent["delta"]["type"] = "input_json_delta";
+                deltaEvent["delta"]["partial_json"] = arguments;
+                AddAnthropicEvent("content_block_delta", deltaEvent, frames);
+            }
+        }
+    }
+
     std::vector<std::string> Begin() {
         std::vector<std::string> frames;
         if (begun || finished) return frames;
         if (failure) throw *failure;
+        if (protocol == ApiProtocol::Responses) {
+            begun = true;
+            if (stream && !responsesStream.created) {
+                responsesStream.created = true;
+                const auto initial = BuildResponsesResponse(promptTokens, 0, cachedPromptTokens, 0, "", true);
+                Json::Value created;
+                created["response"] = initial;
+                AddResponsesEvent("response.created", std::move(created), frames);
+                Json::Value progress;
+                progress["response"] = initial;
+                AddResponsesEvent("response.in_progress", std::move(progress), frames);
+            }
+            return frames;
+        }
+        if (protocol == ApiProtocol::Messages) {
+            begun = true;
+            if (stream && !anthropicStream.started) {
+                anthropicStream.started = true;
+                Json::Value message(Json::objectValue);
+                message["id"] = identity.id;
+                message["type"] = "message";
+                message["role"] = "assistant";
+                message["model"] = identity.model;
+                message["content"] = Json::arrayValue;
+                message["stop_reason"] = Json::nullValue;
+                message["stop_sequence"] = Json::nullValue;
+                message["usage"]["input_tokens"] = Json::UInt64(promptTokens);
+                message["usage"]["output_tokens"] = Json::UInt64(0);
+                if (cachedPromptTokens > 0) {
+                    message["usage"]["cache_read_input_tokens"] = Json::UInt64(cachedPromptTokens);
+                }
+                Json::Value start;
+                start["message"] = std::move(message);
+                AddAnthropicEvent("message_start", std::move(start), frames);
+            }
+            return frames;
+        }
         if (isTextCompletion) {
             if (stream && echoPrompt && !rawPromptText.empty()) {
                 EmitCompletionText(rawPromptText, frames);
@@ -1090,17 +1649,30 @@ struct ChatOutput::State {
     ChatCompletion Fail(const ApiError& error) {
         if (finished) return Snapshot();
         ChatCompletion result;
-        result.json = error.ToJson();
+        result.json = error.ToJson(protocol);
         result.httpStatus = error.httpStatus;
         result.failed = true;
         result.errorSummary = error.code + ": " + error.what();
         result.warnings = warnings;
-        if (result.json.size() + 8 + std::char_traits<char>::length(kDoneFrame) > kErrorReserveBytes) {
-            result.json = ApiError(500, "server_error", "Chat generation failed").ToJson();
+        if (result.json.size() + 32 > kErrorReserveBytes) {
+            result.json = ApiError(500, "server_error", "Chat generation failed").ToJson(protocol);
         }
         if (stream) {
-            result.sseFrames.push_back("data: " + result.json + "\n\n");
-            result.sseFrames.emplace_back(kDoneFrame);
+            if (protocol == ApiProtocol::Responses) {
+                Json::Value data(Json::objectValue);
+                data["type"] = "error";
+                data["sequence_number"] = Json::UInt64(responsesStream.sequence++);
+                data["code"] = SafeDiagnostic(error.code, 64);
+                data["message"] = SafeDiagnostic(error.what(), 512);
+                if (error.param.empty()) data["param"] = Json::nullValue;
+                else data["param"] = SafeDiagnostic(error.param, 128);
+                result.sseFrames.push_back("event: error\ndata: " + JsonText(data) + "\n\n");
+            } else if (protocol == ApiProtocol::Messages) {
+                result.sseFrames.push_back("event: error\ndata: " + result.json + "\n\n");
+            } else {
+                result.sseFrames.push_back("data: " + result.json + "\n\n");
+                result.sseFrames.emplace_back(kDoneFrame);
+            }
             for (const auto& frame : result.sseFrames) emittedBytes += frame.size();
         }
         finished = true;
@@ -1510,32 +2082,89 @@ struct ChatOutput::State {
                     finalReasoningTokens = std::min<uint64_t>(finalReasoningTokens, summary.generatedTokens);
                 }
             }
-            auto value = Envelope(false);
-            Json::Value message(Json::objectValue);
-            message["role"] = "assistant";
-            message["content"] = content.empty() && !toolCalls.empty() ? Json::Value(Json::nullValue) : Json::Value(content);
-            message["reasoning_content"] = reasoning;
-            if (!toolCalls.empty()) message["tool_calls"] = toolCalls;
-            Json::Value choice(Json::objectValue);
-            choice["index"] = 0;
-            choice["message"] = std::move(message);
-            choice["finish_reason"] = reason;
-            value["choices"].append(std::move(choice));
-            value["usage"] = Usage(effectivePromptTokens, summary.generatedTokens, cachedPromptTokens, finalReasoningTokens);
+            Json::Value value;
+            if (protocol == ApiProtocol::Responses) {
+                value = BuildResponsesResponse(effectivePromptTokens, summary.generatedTokens,
+                                               cachedPromptTokens, finalReasoningTokens, reason, false);
+            } else if (protocol == ApiProtocol::Messages) {
+                value = BuildMessagesResponse(effectivePromptTokens, summary.generatedTokens,
+                                              cachedPromptTokens, reason);
+            } else {
+                value = Envelope(false);
+                Json::Value message(Json::objectValue);
+                message["role"] = "assistant";
+                message["content"] = content.empty() && !toolCalls.empty() ? Json::Value(Json::nullValue) : Json::Value(content);
+                message["reasoning_content"] = reasoning;
+                if (!toolCalls.empty()) message["tool_calls"] = toolCalls;
+                Json::Value choice(Json::objectValue);
+                choice["index"] = 0;
+                choice["message"] = std::move(message);
+                choice["finish_reason"] = reason;
+                value["choices"].append(std::move(choice));
+                value["usage"] = Usage(effectivePromptTokens, summary.generatedTokens, cachedPromptTokens, finalReasoningTokens);
+            }
             ChatCompletion result;
             result.json = JsonText(value);
             if (!stream && result.json.size() > normalLimit) throw ApiError(502, "output_limit_exceeded", "Serialized chat output exceeds the configured byte limit");
             if (stream) {
-                AddDelta(Json::Value(Json::objectValue), frames, reason);
-                if (includeUsage) {
-                    auto usageChunk = Envelope(true);
-                    usageChunk["usage"] = Usage(effectivePromptTokens, summary.generatedTokens, cachedPromptTokens, finalReasoningTokens);
-                    AddFrame(usageChunk, frames);
+                if (protocol == ApiProtocol::Responses) {
+                    CloseResponsesReasoning(frames);
+                    CloseResponsesMessage(frames);
+                    for (Json::ArrayIndex i = 0; i < toolCalls.size(); ++i) {
+                        const int callIndex = static_cast<int>(i);
+                        if (responsesStream.tools.find(callIndex) == responsesStream.tools.end()) {
+                            Json::Value delta(Json::objectValue);
+                            Json::Value call(Json::objectValue);
+                            call["index"] = callIndex;
+                            call["id"] = toolCalls[i]["id"];
+                            call["type"] = "function";
+                            call["function"]["name"] = toolCalls[i]["function"]["name"];
+                            call["function"]["arguments"] = toolCalls[i]["function"]["arguments"];
+                            delta["tool_calls"].append(std::move(call));
+                            EmitAlternateToolDelta(delta, frames);
+                        }
+                        CloseResponsesTool(callIndex, frames);
+                    }
+                    Json::Value completed;
+                    completed["response"] = value;
+                    const char* eventType = value["status"].asString() == "incomplete"
+                        ? "response.incomplete" : "response.completed";
+                    AddResponsesEvent(eventType, std::move(completed), frames);
+                } else if (protocol == ApiProtocol::Messages) {
+                    if (anthropicStream.nextBlockIndex == 0) {
+                        Json::Value block(Json::objectValue);
+                        block["type"] = "text";
+                        block["text"] = "";
+                        Json::Value start;
+                        start["index"] = anthropicStream.nextBlockIndex++;
+                        start["content_block"] = std::move(block);
+                        AddAnthropicEvent("content_block_start", start, frames);
+                        anthropicStream.activeBlockIndex = 0;
+                        anthropicStream.activeKind = AnthropicStreamState::ActiveKind::Text;
+                    }
+                    CloseAnthropicActiveBlock(frames);
+                    Json::Value deltaEvent;
+                    deltaEvent["delta"]["stop_reason"] = MessagesStopReason(reason);
+                    if (stopMatcher.Matched()) {
+                        deltaEvent["delta"]["stop_sequence"] = stopMatcher.MatchedSequence();
+                    } else {
+                        deltaEvent["delta"]["stop_sequence"] = Json::nullValue;
+                    }
+                    deltaEvent["usage"]["output_tokens"] = Json::UInt64(summary.generatedTokens);
+                    AddAnthropicEvent("message_delta", std::move(deltaEvent), frames);
+                    AddAnthropicEvent("message_stop", Json::Value(Json::objectValue), frames);
+                } else {
+                    AddDelta(Json::Value(Json::objectValue), frames, reason);
+                    if (includeUsage) {
+                        auto usageChunk = Envelope(true);
+                        usageChunk["usage"] = Usage(effectivePromptTokens, summary.generatedTokens, cachedPromptTokens, finalReasoningTokens);
+                        AddFrame(usageChunk, frames);
+                    }
+                    const size_t doneBytes = std::char_traits<char>::length(kDoneFrame);
+                    if (doneBytes > normalLimit - emittedBytes) throw ApiError(502, "output_limit_exceeded", "Serialized chat output exceeds the configured byte limit");
+                    emittedBytes += doneBytes;
+                    frames.emplace_back(kDoneFrame);
                 }
-                const size_t doneBytes = std::char_traits<char>::length(kDoneFrame);
-                if (doneBytes > normalLimit - emittedBytes) throw ApiError(502, "output_limit_exceeded", "Serialized chat output exceeds the configured byte limit");
-                emittedBytes += doneBytes;
-                frames.emplace_back(kDoneFrame);
             }
             result.sseFrames = std::move(frames);
             result.warnings = warnings;

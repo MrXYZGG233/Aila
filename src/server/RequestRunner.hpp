@@ -124,6 +124,12 @@ public:
                std::string body,
                ChatIdentity identity,
                bool isTextCompletion = false);
+    RequestRun(std::shared_ptr<RequestRunner> owner,
+               const trantor::TcpConnectionPtr& connection,
+               HttpReply reply,
+               std::string body,
+               ChatIdentity identity,
+               ApiProtocol protocol);
 
     void Execute() noexcept;
     void ArmDeadline();
@@ -183,6 +189,7 @@ private:
     HttpReply reply_;
     std::string body_;
     ChatIdentity identity_;
+    ApiProtocol protocol_ = ApiProtocol::ChatCompletions;
     bool isTextCompletion_ = false;
     std::chrono::milliseconds idleTimeout_{0};
     std::atomic<int64_t> deadlineNs_{0};
@@ -281,6 +288,7 @@ public:
     bool ClaimConnection(const trantor::TcpConnectionPtr& connection);
     void SocketOptions(int descriptor);
     void Handle(const drogon::HttpRequestPtr& request, HttpReply callback, bool isTextCompletion = false);
+    void Handle(const drogon::HttpRequestPtr& request, HttpReply callback, ApiProtocol protocol);
     bool PostMediaJob(std::function<void()> job);
 
     // Request lifecycle observations.

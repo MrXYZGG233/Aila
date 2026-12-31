@@ -17,10 +17,18 @@ class Tokenizer;
 
 namespace aila::server {
 
+enum class ApiProtocol {
+    ChatCompletions,
+    TextCompletions,
+    Responses,
+    Messages
+};
+
 class ApiError : public std::runtime_error {
 public:
     ApiError(int status, std::string errorCode, std::string message, std::string parameter = {});
     std::string ToJson() const;
+    std::string ToJson(ApiProtocol protocol) const;
 
     int httpStatus;
     std::string code;
@@ -59,6 +67,7 @@ struct VisionTokenSpan {
 };
 
 struct PreparedChat {
+    ApiProtocol protocol = ApiProtocol::ChatCompletions;
     bool stream = false;
     bool includeUsage = false;
     bool parallelToolCalls = true;
@@ -107,6 +116,22 @@ PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer,
 // chat template or reasoning/tool output splitting.
 PreparedChat PrepareCompletion(std::string_view body, const Tokenizer& tokenizer,
                                const ChatSettings& settings);
+
+// OpenAI Responses API (/v1/responses) request preparation. The request is
+// validated and translated into the canonical internal chat form.
+PreparedChat PrepareResponses(std::string_view body, const Tokenizer& tokenizer,
+                              const ChatSettings& settings);
+
+// Anthropic Messages API (/v1/messages) request preparation. The request is
+// validated and translated into the canonical internal chat form.
+PreparedChat PrepareMessages(std::string_view body, const Tokenizer& tokenizer,
+                             const ChatSettings& settings);
+
+// Translate a Responses API or Anthropic Messages API request body into the
+// canonical OpenAI-style chat-completions JSON object (used by DiffusionGemma
+// workers that parse chat JSON inside the worker process).
+std::string TranslateResponsesToChatRequest(std::string_view body, const ChatSettings& settings);
+std::string TranslateMessagesToChatRequest(std::string_view body, const ChatSettings& settings);
 
 // Prepare an OpenAI-style chat request (text and optional data-URI images) for
 // an IPC v1 external chat backend such as DiffusionGemma, where template

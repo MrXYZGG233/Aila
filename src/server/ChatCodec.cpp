@@ -143,6 +143,26 @@ std::string ApiError::ToJson() const {
     return JsonText(result);
 }
 
+std::string ApiError::ToJson(ApiProtocol protocol) const {
+    if (protocol != ApiProtocol::Messages) return ToJson();
+    const char* type = "invalid_request_error";
+    if (httpStatus == 401) type = "authentication_error";
+    else if (httpStatus == 403) type = "permission_error";
+    else if (httpStatus == 404) type = "not_found_error";
+    else if (httpStatus == 413) type = "request_too_large";
+    else if (httpStatus == 429) type = "rate_limit_error";
+    else if (httpStatus == 503) type = "overloaded_error";
+    else if (httpStatus >= 500) type = "api_error";
+    else if (httpStatus == 400 || httpStatus == 409 || httpStatus == 422) type = "invalid_request_error";
+    Json::Value result(Json::objectValue);
+    result["type"] = "error";
+    Json::Value error(Json::objectValue);
+    error["type"] = type;
+    error["message"] = SafeDiagnostic(what(), 512);
+    result["error"] = std::move(error);
+    return JsonText(result);
+}
+
 void FinalizeVisionChat(PreparedChat& prepared, const std::vector<uint32_t>& tokenCounts,
                         const Tokenizer& tokenizer, const ChatSettings& settings) {
     if (prepared.images.empty() || prepared.renderedPromptTemplate.empty() || prepared.visionSentinelPrefix.empty()) {

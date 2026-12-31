@@ -196,6 +196,7 @@ aila_define_chat_target(
         src/server/ServerJson.cpp
         src/server/ChatCodec.cpp
         src/server/ChatRequestParser.cpp
+        src/server/AlternateApiRequest.cpp
         src/server/ChatOutputStream.cpp
         src/utils/Tokenizer.cpp
         src/base/Profiling.cpp

@@ -1240,6 +1240,7 @@ PreparedChat PrepareCompletion(std::string_view body, const Tokenizer& tokenizer
     ValidateSettings(settings);
     const auto root = ParseBody(body, settings.maxBodyBytes);
     PreparedChat prepared;
+    prepared.protocol = ApiProtocol::TextCompletions;
     prepared.isTextCompletion = true;
     RecordUnknownFields(
         root,

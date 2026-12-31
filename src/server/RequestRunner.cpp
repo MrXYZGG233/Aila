@@ -247,6 +247,15 @@ RequestRun::RequestRun(std::shared_ptr<RequestRunner> service,
                        std::string body,
                        ChatIdentity identity,
                        bool textCompletion)
+    : RequestRun(std::move(service), connection, std::move(reply), std::move(body), std::move(identity),
+                 textCompletion ? ApiProtocol::TextCompletions : ApiProtocol::ChatCompletions) {}
+
+RequestRun::RequestRun(std::shared_ptr<RequestRunner> service,
+                       const trantor::TcpConnectionPtr& connection,
+                       HttpReply reply,
+                       std::string body,
+                       ChatIdentity identity,
+                       ApiProtocol protocol)
     : owner_(service),
       connection_(connection),
       key_(connection.get()),
@@ -254,7 +263,8 @@ RequestRun::RequestRun(std::shared_ptr<RequestRunner> service,
       reply_(std::move(reply)),
       body_(std::move(body)),
       identity_(std::move(identity)),
-      isTextCompletion_(textCompletion),
+      protocol_(protocol),
+      isTextCompletion_(protocol == ApiProtocol::TextCompletions),
       idleTimeout_(service->SnapshotRequestTimeout()) {
     TouchActivity();
 }
@@ -527,7 +537,7 @@ void RequestRun::SendJson(std::string text, int status) {
 
 void RequestRun::SendError(const ApiError& error, ChatOutput* output) {
     if (cancelled_.load() || ioFailed_.load()) return;
-    if (!responseStarted_) { SendJson(error.ToJson(), error.httpStatus); return; }
+    if (!responseStarted_) { SendJson(error.ToJson(protocol_), error.httpStatus); return; }
     if (streaming_ && output) {
         bool busyPending = false;
         {
@@ -909,7 +919,18 @@ void RequestRun::Execute() noexcept {
             if (isTextCompletion_) {
                 throw ApiError(400, "unsupported_endpoint", "DiffusionGemma only supports /v1/chat/completions");
             }
-            auto prepared = PrepareDiffusionChat(body_, configSnap.chat);
+            PreparedChat prepared;
+            if (protocol_ == ApiProtocol::Responses) {
+                const auto translated = TranslateResponsesToChatRequest(body_, configSnap.chat);
+                prepared = PrepareDiffusionChat(translated, configSnap.chat);
+                prepared.protocol = ApiProtocol::Responses;
+            } else if (protocol_ == ApiProtocol::Messages) {
+                const auto translated = TranslateMessagesToChatRequest(body_, configSnap.chat);
+                prepared = PrepareDiffusionChat(translated, configSnap.chat);
+                prepared.protocol = ApiProtocol::Messages;
+            } else {
+                prepared = PrepareDiffusionChat(body_, configSnap.chat);
+            }
             body_.clear(); body_.shrink_to_fit();
             streaming_ = prepared.stream;
             hasVisionRequest = !prepared.images.empty();
@@ -941,8 +962,12 @@ void RequestRun::Execute() noexcept {
                 }
             }
             const std::string messagesJson = BuildDiffusionMessagesJson(prepared, tempFiles.utf8Paths);
+            const char* diffusionPath = "/v1/chat/completions";
+            if (protocol_ == ApiProtocol::Responses) diffusionPath = "/v1/responses";
+            else if (protocol_ == ApiProtocol::Messages) diffusionPath = "/v1/messages";
             DefaultServerLog().Info("http",
-                "admitted id=" + identity_.id + " method=POST path=/v1/chat/completions model=" + identity_.model +
+                "admitted id=" + identity_.id + " method=POST path=" + std::string(diffusionPath) +
+                " model=" + identity_.model +
                 " backend=diffusion_gemma_nf4 stream=" + (streaming_ ? "true" : "false") +
                 " images=" + std::to_string(prepared.images.size()));
             output = std::make_unique<ChatOutput>(identity_, prepared, configSnap.chat.maxOutputBytes);
@@ -1011,9 +1036,22 @@ void RequestRun::Execute() noexcept {
             if (!tokenizer) {
                 throw ApiError(503, "model_not_loaded", "No LLM tokenizer is loaded");
             }
-            auto prepared = isTextCompletion_
-                ? PrepareCompletion(body_, *tokenizer, configSnap.chat)
-                : PrepareChat(body_, *tokenizer, configSnap.chat);
+            PreparedChat prepared;
+            switch (protocol_) {
+                case ApiProtocol::TextCompletions:
+                    prepared = PrepareCompletion(body_, *tokenizer, configSnap.chat);
+                    break;
+                case ApiProtocol::Responses:
+                    prepared = PrepareResponses(body_, *tokenizer, configSnap.chat);
+                    break;
+                case ApiProtocol::Messages:
+                    prepared = PrepareMessages(body_, *tokenizer, configSnap.chat);
+                    break;
+                case ApiProtocol::ChatCompletions:
+                default:
+                    prepared = PrepareChat(body_, *tokenizer, configSnap.chat);
+                    break;
+            }
             body_.clear(); body_.shrink_to_fit();
             streaming_ = prepared.stream;
             hasVisionRequest = !prepared.images.empty();
@@ -1584,9 +1622,13 @@ void RequestRun::Execute() noexcept {
                 }
                 ignoredSummary += "]";
             }
+            const char* requestPath = "/v1/chat/completions";
+            if (protocol_ == ApiProtocol::TextCompletions) requestPath = "/v1/completions";
+            else if (protocol_ == ApiProtocol::Responses) requestPath = "/v1/responses";
+            else if (protocol_ == ApiProtocol::Messages) requestPath = "/v1/messages";
             DefaultServerLog().Info("http",
                 "admitted id=" + identity_.id + " method=POST path=" +
-                std::string(isTextCompletion_ ? "/v1/completions" : "/v1/chat/completions") +
+                std::string(requestPath) +
                 " model=" + identity_.model +
                 (configSnap.options.WorkerCount() > 1 && boundWorkerIndex
                     ? (" worker=" + std::to_string(*boundWorkerIndex))
@@ -2562,6 +2604,12 @@ void RequestRunner::SocketOptions(int descriptor) {
 }
 
 void RequestRunner::Handle(const drogon::HttpRequestPtr& request, HttpReply callback, bool isTextCompletion) {
+    Handle(request, std::move(callback), isTextCompletion
+        ? ApiProtocol::TextCompletions : ApiProtocol::ChatCompletions);
+}
+
+void RequestRunner::Handle(const drogon::HttpRequestPtr& request, HttpReply callback, ApiProtocol protocol) {
+    const bool isTextCompletion = protocol == ApiProtocol::TextCompletions;
     if (stopping_.load())
         throw ApiError(503, "worker_unavailable", "The inference service is stopping");
     if (!ready_.load())
@@ -2603,13 +2651,16 @@ void RequestRunner::Handle(const drogon::HttpRequestPtr& request, HttpReply call
         throw ApiError(413, "request_too_large", "The JSON body exceeds the configured limit");
     ChatIdentity identity;
     const std::string epochTag = hasSharedLlm ? primaryEpoch.substr(0, 12) : "diffusionv1";
-    identity.id = (isTextCompletion ? std::string("cmpl-") : std::string("chatcmpl-")) +
-                  epochTag + "-" + std::to_string(++nextId_);
+    const char* idPrefix = isTextCompletion ? "cmpl-"
+        : protocol == ApiProtocol::Responses ? "resp_"
+        : protocol == ApiProtocol::Messages ? "msg_"
+        : "chatcmpl-";
+    identity.id = std::string(idPrefix) + epochTag + "-" + std::to_string(++nextId_);
     identity.model = snap.options.modelId;
     identity.createdUnixSeconds = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     auto run = std::make_shared<RequestRun>(shared_from_this(), connection, std::move(callback),
-                                            std::string(request->body()), std::move(identity), isTextCompletion);
+                                            std::string(request->body()), std::move(identity), protocol);
     {
         std::lock_guard<std::mutex> lock(requestMutex_);
         const auto occupied = std::count_if(active_.begin(), active_.end(),

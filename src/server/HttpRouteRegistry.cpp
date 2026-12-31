@@ -71,6 +71,7 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
             path == "/v1/audio/speech" || path == "/v1/vision/detections";
         if (path != "/health" && path != "/healthz" && path != "/v1/models" &&
             path != "/v1/chat/completions" && path != "/v1/completions" &&
+            path != "/v1/responses" && path != "/v1/messages" &&
             !allowMediaPath && !allowWebUiAsset && !allowWebUiApi) {
             reply(JsonResponse(ApiError(404, "not_found", "Unknown endpoint").ToJson(), 404));
             return;
@@ -102,8 +103,10 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
                 const std::string authHeader = request->getHeader("authorization");
                 const std::string xApiKeyHeader = request->getHeader("x-api-key");
                 if (!IsAuthorizedRequest(authHeader, xApiKeyHeader, opts.apiKey)) {
-                    auto response = JsonResponse(
-                        ApiError(401, "invalid_api_key", "Invalid or missing API key").ToJson(), 401);
+                    const ApiError authError(401, "invalid_api_key", "Invalid or missing API key");
+                    const auto authProtocol = path == "/v1/messages" ? ApiProtocol::Messages
+                        : ApiProtocol::ChatCompletions;
+                    auto response = JsonResponse(authError.ToJson(authProtocol), 401);
                     response->addHeader("WWW-Authenticate", "Bearer realm=\"AilaServer\"");
                     reply(response);
                     return;
@@ -126,7 +129,7 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
                 response->addHeader("Vary", "Origin");
             }
             response->addHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-            response->addHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Requested-With");
+            response->addHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Requested-With, Anthropic-Version, Anthropic-Beta");
             response->addHeader("Access-Control-Max-Age", "86400");
         }
     });
@@ -195,6 +198,27 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
             reply(JsonResponse(ApiError(500, "request_dispatch_failed", "Could not dispatch the request").ToJson(), 500));
         }
     }, {drogon::Post});
+
+    auto registerAlternateApi = [&app, runner](const char* path, ApiProtocol protocol) {
+        app.registerHandler(path, [runner, protocol, path](const drogon::HttpRequestPtr& request, HttpReply&& reply) {
+            try { runner->Handle(request, reply, protocol); }
+            catch (const ApiError& error) {
+                DefaultServerLog().Warn("http",
+                    std::string("rejected POST ") + path + " status=" + std::to_string(error.httpStatus) +
+                    " code=" + error.code + (error.param.empty() ? std::string{} : (" param=" + error.param)) +
+                    " msg=" + error.what());
+                reply(JsonResponse(error.ToJson(protocol), error.httpStatus));
+            }
+            catch (const std::exception& e) {
+                DefaultServerLog().Error("http", std::string("dispatch_failed POST ") + path + ": " + e.what());
+                reply(JsonResponse(
+                    ApiError(500, "request_dispatch_failed", "Could not dispatch the request").ToJson(protocol),
+                    500));
+            }
+        }, {drogon::Post});
+    };
+    registerAlternateApi("/v1/responses", ApiProtocol::Responses);
+    registerAlternateApi("/v1/messages", ApiProtocol::Messages);
 
     app.registerHandler("/v1/audio/transcriptions", [runner](const drogon::HttpRequestPtr& request, HttpReply&& reply) {
         try {
