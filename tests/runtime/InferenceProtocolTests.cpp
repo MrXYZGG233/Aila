@@ -6,12 +6,19 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace wire = aila::ipc::v2;
 using aila::ipc::Frame;
@@ -270,6 +277,102 @@ void TestLittleEndianTokens() {
     Expect(!wire::encode_token_ids({-1}, bytes, error), "Negative input token accepted");
     std::vector<int32_t> excessive(4097, 1);
     Expect(!wire::encode_token_ids(excessive, bytes, error), "Prompt token hard limit ignored");
+}
+
+void TestBulkTokenCodecWireParityAndNegativeRejection() {
+    wire::ValidationError error;
+
+    // Empty token sequence roundtrip
+    {
+        std::vector<std::byte> encoded{std::byte{0x42}};
+        Success(wire::encode_token_ids({}, encoded, error), error);
+        Expect(encoded.empty(), "Empty token sequence should encode to empty bytes");
+        std::vector<int32_t> decoded{99};
+        Success(wire::decode_token_ids({}, 0, decoded, error), error);
+        Expect(decoded.empty(), "Empty attachment should decode to empty token vector");
+    }
+
+    // Wire-byte parity against byte-wise write_u32_le reference on a larger buffer
+    {
+        constexpr size_t kCount = 2048;
+        std::vector<int32_t> tokens(kCount);
+        tokens[0] = 0;
+        tokens[1] = 1;
+        tokens[2] = 0x01020304;
+        tokens[3] = (std::numeric_limits<int32_t>::max)();
+        for (size_t i = 4; i < kCount; ++i) {
+            tokens[i] = static_cast<int32_t>((i * 2654435761u) & 0x7fffffffu);
+        }
+
+        std::vector<std::byte> reference(kCount * 4);
+        for (size_t i = 0; i < kCount; ++i) {
+            aila::ipc::write_u32_le(reference.data() + i * 4, static_cast<uint32_t>(tokens[i]));
+        }
+
+        std::vector<std::byte> encoded;
+        Success(wire::encode_token_ids(tokens, encoded, error), error);
+        Expect(encoded == reference, "Bulk encode_token_ids wire bytes differed from byte-wise reference");
+
+        std::vector<int32_t> decoded;
+        Success(wire::decode_token_ids(encoded, kCount, decoded, error), error);
+        Expect(decoded == tokens, "Bulk decode_token_ids failed to roundtrip reference bytes");
+    }
+
+    // Negative token rejection at start, middle, and end positions for both encode and decode
+    const std::array<size_t, 3> positions{0, 16, 31};
+    const std::array<int32_t, 2> negativeValues{-1, (std::numeric_limits<int32_t>::min)()};
+    for (const size_t pos : positions) {
+        for (const int32_t neg : negativeValues) {
+            std::vector<int32_t> badTokens(32, 7);
+            badTokens[pos] = neg;
+
+            std::vector<std::byte> sentinelBytes{std::byte{0xaa}, std::byte{0x55}};
+            Expect(!wire::encode_token_ids(badTokens, sentinelBytes, error),
+                   "encode_token_ids accepted negative token");
+            Expect(error.code == wire::ErrorCode::InvalidArgument &&
+                       error.message == "Token IDs cannot be negative",
+                   "encode_token_ids negative token error code/message changed");
+            Expect(sentinelBytes.size() == 2 && sentinelBytes[0] == std::byte{0xaa},
+                   "Failed encode_token_ids mutated output bytes");
+
+            std::vector<std::byte> rawBytes(32 * 4);
+            for (size_t i = 0; i < 32; ++i) {
+                const uint32_t word = (i == pos) ? static_cast<uint32_t>(neg) : 7u;
+                aila::ipc::write_u32_le(rawBytes.data() + i * 4, word);
+            }
+            std::vector<int32_t> sentinelTokens{123, 456};
+            Expect(!wire::decode_token_ids(rawBytes, 32, sentinelTokens, error),
+                   "decode_token_ids accepted negative token");
+            Expect(error.code == wire::ErrorCode::InvalidArgument &&
+                       error.message == "Token attachment contains a negative token ID",
+                   "decode_token_ids negative token error code/message changed");
+            Expect(sentinelTokens == std::vector<int32_t>({123, 456}),
+                   "Failed decode_token_ids mutated output tokens");
+        }
+    }
+
+    // Exact ResourceLimit error preservation
+    {
+        wire::Limits limits;
+        std::vector<int32_t> excessive(limits.maxPromptTokens + 1, 1);
+        std::vector<std::byte> sentinelBytes{std::byte{0x11}};
+        Expect(!wire::encode_token_ids(excessive, sentinelBytes, error, limits),
+               "encode_token_ids accepted token count above limit");
+        Expect(error.code == wire::ErrorCode::ResourceLimit &&
+                   error.message == "Token attachment exceeds its limit",
+               "encode_token_ids limit error code/message changed");
+        Expect(sentinelBytes.size() == 1 && sentinelBytes[0] == std::byte{0x11},
+               "Failed encode_token_ids mutated output bytes on limit error");
+
+        std::vector<int32_t> sentinelTokens{99};
+        Expect(!wire::decode_token_ids({}, limits.maxPromptTokens + 1, sentinelTokens, error, limits),
+               "decode_token_ids accepted token count above limit");
+        Expect(error.code == wire::ErrorCode::ResourceLimit &&
+                   error.message == "Token attachment count exceeds its limit",
+               "decode_token_ids limit error code/message changed");
+        Expect(sentinelTokens == std::vector<int32_t>({99}),
+               "Failed decode_token_ids mutated output tokens on limit error");
+    }
 }
 
 void TestAllCommands() {
@@ -1463,6 +1566,72 @@ void TestStateTransferExtension() {
     poolWriter.Close();
 }
 
+void TestSharedMemoryPrefaultPool() {
+#ifdef _WIN32
+    const long pid = static_cast<long>(::_getpid());
+#else
+    const long pid = static_cast<long>(::getpid());
+#endif
+    constexpr size_t kSegBytes = 16ull << 20; // 16 MiB parallel prefault threshold
+
+    auto readLinuxThreadCount = []() -> int {
+#ifdef __linux__
+        std::ifstream in("/proc/self/status");
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.rfind("Threads:", 0) == 0) {
+                return std::stoi(line.substr(8));
+            }
+        }
+#endif
+        return -1;
+    };
+
+    int threadsAfterWarm = -1;
+    for (int iter = 0; iter < 4; ++iter) {
+        const std::string key = "aila_pd_prefault_pool_" + std::to_string(pid) + "_" + std::to_string(iter);
+        auto writer = aila::ipc::SharedMemorySegment::Create(key, kSegBytes);
+        writer.PrefaultPages();
+        if (iter == 0) {
+            // Exercise repeated PrefaultPages on the same segment as well.
+            writer.PrefaultPages();
+            threadsAfterWarm = readLinuxThreadCount();
+        } else if (threadsAfterWarm > 0) {
+            const int currentThreads = readLinuxThreadCount();
+            Expect(currentThreads <= threadsAfterWarm,
+                   "Reusable prefault pool spawned extra threads across repeated >=16 MiB calls (" +
+                   std::to_string(currentThreads) + " > " + std::to_string(threadsAfterWarm) + ")");
+        }
+
+        const auto* bytes = static_cast<const uint8_t*>(writer.Data());
+        Expect(bytes[0] == 0 && bytes[kSegBytes / 2] == 0 && bytes[kSegBytes - 1] == 0,
+               "PrefaultPages did not zero-touch start/middle/end pages");
+
+        const uint64_t magic = 0xA11A000000000000ull | static_cast<uint64_t>(iter);
+        std::memcpy(writer.Data(), &magic, sizeof(magic));
+        std::memcpy(static_cast<uint8_t*>(writer.Data()) + kSegBytes - sizeof(magic), &magic, sizeof(magic));
+
+        auto reader = aila::ipc::SharedMemorySegment::OpenReadOnlyFull(key, kSegBytes);
+        Expect(reader.Size() >= kSegBytes, "OpenReadOnlyFull size smaller than 16 MiB");
+        uint64_t head = 0, tail = 0;
+        std::memcpy(&head, reader.Data(), sizeof(head));
+        std::memcpy(&tail, static_cast<const uint8_t*>(reader.Data()) + kSegBytes - sizeof(tail), sizeof(tail));
+        Expect(head == magic && tail == magic, "16 MiB prefaulted SHM content mismatch");
+        reader.Close();
+        writer.Close();
+
+        bool leaked = false;
+        try {
+            auto probe = aila::ipc::SharedMemorySegment::OpenReadOnlyFull(key, 4096);
+            leaked = probe.Valid();
+            probe.Close();
+        } catch (...) {
+            leaked = false;
+        }
+        Expect(!leaked, "16 MiB SHM segment leaked after Close(): " + key);
+    }
+}
+
 void TestDirectValidationErrorParityAndTokenBenchmark() {
     wire::ValidationError error;
     const wire::Limits limits = wire::hard_limits();
@@ -1775,6 +1944,271 @@ void TestEngineTelemetryExtension() {
     }
 }
 
+void TestDirectEventFrameWirePath() {
+    wire::Limits limits;
+    wire::ValidationError error;
+
+    auto assertByteIdenticalAndRoundtrip = [&](const wire::Event& ev, const char* label) {
+        Frame legacyFrame;
+        Success(wire::make_event(ev, legacyFrame, error, limits), error);
+        std::vector<std::byte> legacyBytes;
+        Success(wire::encode_frame(legacyFrame, legacyBytes, error, wire::frame_bounds(wire::Channel::Event, limits)), error);
+
+        Success(wire::validate_event(ev, error, limits), error);
+        std::vector<std::byte> directBytes;
+        Success(wire::encode_event_frame(ev, directBytes, error, limits), error);
+        Expect(directBytes == legacyBytes, std::string("encode_event_frame byte mismatch for ") + label);
+
+        wire::Event decoded;
+        // Pre-populate stale fields to ensure decode_event_frame overwrites/clears them.
+        decoded.kind = wire::EventKind::DomainFault;
+        decoded.message = "stale";
+        decoded.summary.message = "stale-summary";
+        decoded.summary.stopTokenId = 999;
+        decoded.errorCode = wire::ErrorCode::RuntimeFault;
+        decoded.logLevel = 3;
+        Success(wire::decode_event_frame(directBytes, decoded, error, limits), error);
+
+        Expect(decoded.kind == ev.kind, std::string("kind mismatch for ") + label);
+        Expect(decoded.epoch == ev.epoch, std::string("epoch mismatch for ") + label);
+        Expect(decoded.eventOrdinal == ev.eventOrdinal, std::string("eventOrdinal mismatch for ") + label);
+        if (ev.kind == wire::EventKind::Token) {
+            Expect(decoded.identity.inferenceId == ev.identity.inferenceId &&
+                       decoded.identity.modelId == ev.identity.modelId &&
+                       decoded.identity.sessionId == ev.identity.sessionId &&
+                       decoded.sequence == ev.sequence &&
+                       decoded.tokenId == ev.tokenId &&
+                       decoded.summary.status == ev.summary.status &&
+                       decoded.summary.promptTokensProcessed == ev.summary.promptTokensProcessed &&
+                       decoded.summary.generatedTokens == ev.summary.generatedTokens &&
+                       decoded.summary.endReason == wire::EndReason::None &&
+                       !decoded.summary.stopTokenId.has_value() &&
+                       !decoded.summary.errorCode.has_value() &&
+                       decoded.summary.message.empty() &&
+                       decoded.logLevel == 0 &&
+                       !decoded.errorCode.has_value() &&
+                       decoded.message.empty() &&
+                       !decoded.telemetry.has_value(),
+                   std::string("token fields mismatch or stale state remained for ") + label);
+        } else if (ev.kind == wire::EventKind::Terminal) {
+            Expect(decoded.identity.inferenceId == ev.identity.inferenceId &&
+                       decoded.sequence == ev.sequence &&
+                       decoded.summary.status == ev.summary.status &&
+                       decoded.summary.endReason == ev.summary.endReason &&
+                       decoded.summary.stopTokenId == ev.summary.stopTokenId &&
+                       decoded.summary.eventCount == ev.summary.eventCount,
+                   std::string("terminal fields mismatch for ") + label);
+        } else if (ev.kind == wire::EventKind::Log) {
+            Expect(decoded.logLevel == ev.logLevel && decoded.message == ev.message,
+                   std::string("log fields mismatch for ") + label);
+        } else if (ev.kind == wire::EventKind::DomainFault) {
+            Expect(decoded.errorCode == ev.errorCode && decoded.message == ev.message,
+                   std::string("domain fault fields mismatch for ") + label);
+        } else if (ev.kind == wire::EventKind::Telemetry) {
+            Expect(decoded.telemetry.has_value() &&
+                       decoded.telemetry->vramHitRate == ev.telemetry->vramHitRate &&
+                       decoded.telemetry->mtpAcceptRate == ev.telemetry->mtpAcceptRate,
+                   std::string("telemetry fields mismatch for ") + label);
+        }
+    };
+
+    // 1. Token (Decode and Finalizing)
+    wire::Event tok;
+    tok.kind = wire::EventKind::Token;
+    tok.epoch = Epoch;
+    tok.identity = {21, 3, 7};
+    tok.sequence = 12;
+    tok.eventOrdinal = 99;
+    tok.tokenId = 151643;
+    tok.summary.status = wire::RequestStatus::Decode;
+    tok.summary.promptTokensProcessed = 128;
+    tok.summary.generatedTokens = 12;
+    assertByteIdenticalAndRoundtrip(tok, "token(decode)");
+
+    tok.summary.status = wire::RequestStatus::Finalizing;
+    tok.eventOrdinal = 100;
+    tok.sequence = 13;
+    tok.summary.generatedTokens = 13;
+    assertByteIdenticalAndRoundtrip(tok, "token(finalizing)");
+
+    // 2. Terminal
+    wire::Summary termSummary = CompleteSummary();
+    termSummary.endReason = wire::EndReason::StopToken;
+    termSummary.stopTokenId = 151645;
+    assertByteIdenticalAndRoundtrip(Terminal(termSummary), "terminal");
+
+    // 3. Log
+    wire::Event logEv;
+    logEv.kind = wire::EventKind::Log;
+    logEv.epoch = Epoch;
+    logEv.eventOrdinal = 101;
+    logEv.logLevel = 2;
+    logEv.message = "line1\n\"quoted\"\\path";
+    assertByteIdenticalAndRoundtrip(logEv, "log");
+
+    // 4. DomainFault
+    wire::Event faultEv;
+    faultEv.kind = wire::EventKind::DomainFault;
+    faultEv.epoch = Epoch;
+    faultEv.eventOrdinal = 102;
+    faultEv.errorCode = wire::ErrorCode::RuntimeFault;
+    faultEv.message = "GPU device lost";
+    assertByteIdenticalAndRoundtrip(faultEv, "domain_fault");
+
+    // 5. Telemetry
+    wire::Event telEv;
+    telEv.kind = wire::EventKind::Telemetry;
+    telEv.epoch = Epoch;
+    telEv.eventOrdinal = 103;
+    wire::EngineTelemetryEvent telPayload;
+    telPayload.vramHitRate = 92.5;
+    telPayload.mtpAcceptRate = 68.0;
+    telEv.telemetry = telPayload;
+    assertByteIdenticalAndRoundtrip(telEv, "telemetry");
+
+    // 6. Reuse buffer and Event across multiple token encodes/decodes.
+    std::vector<std::byte> reusedBytes;
+    wire::Event reusedDecoded;
+    for (uint64_t seq = 1; seq <= 8; ++seq) {
+        tok.sequence = seq;
+        tok.eventOrdinal = 200 + seq;
+        tok.summary.generatedTokens = seq;
+        tok.summary.status = wire::RequestStatus::Decode;
+        tok.tokenId = static_cast<int32_t>(1000 + seq);
+        Success(wire::encode_event_frame(tok, reusedBytes, error, limits), error);
+        Success(wire::decode_event_frame(reusedBytes, reusedDecoded, error, limits), error);
+        Expect(reusedDecoded.sequence == seq && reusedDecoded.tokenId == tok.tokenId,
+               "reused buffer/event roundtrip mismatch");
+    }
+
+    // 7. Validation parity on malformed frames (same error codes + output untouched).
+    std::vector<std::byte> validTokBytes;
+    Success(wire::encode_event_frame(tok, validTokBytes, error, limits), error);
+    const std::string validHeader = Header(validTokBytes);
+
+    auto assertRejectParity = [&](const std::vector<std::byte>& raw, const char* label,
+                                  const wire::Limits& testLimits = {}) {
+        Frame legacyDecoded;
+        wire::Event legacyEvent;
+        wire::ValidationError legacyErr;
+        const bool legacyOk = wire::decode_frame(raw, legacyDecoded, legacyErr,
+                                                 wire::frame_bounds(wire::Channel::Event, testLimits)) &&
+                              wire::parse_event(legacyDecoded, legacyEvent, legacyErr, testLimits);
+        Expect(!legacyOk, std::string("legacy path unexpectedly accepted: ") + label);
+
+        wire::Event directEvent;
+        directEvent.tokenId = 77777;
+        directEvent.eventOrdinal = 88888;
+        wire::ValidationError directErr;
+        const bool directOk = wire::decode_event_frame(raw, directEvent, directErr, testLimits);
+        Expect(!directOk, std::string("decode_event_frame unexpectedly accepted: ") + label);
+        Expect(directErr.code == legacyErr.code,
+               std::string("error code mismatch for ") + label +
+               " (direct=" + std::string(wire::to_string(directErr.code)) +
+               ", legacy=" + std::string(wire::to_string(legacyErr.code)) + ")");
+        Expect(directEvent.tokenId == 77777 && directEvent.eventOrdinal == 88888,
+               std::string("failed decode_event_frame mutated output for ") + label);
+    };
+
+    // Trailing byte
+    {
+        auto raw = validTokBytes;
+        raw.push_back(std::byte{0});
+        assertRejectParity(raw, "trailing byte");
+    }
+    // Non-zero attachment
+    assertRejectParity(RawFrame(validHeader, {std::byte{1}}), "non-zero attachment");
+    // Invalid UTF-8
+    {
+        std::string badUtf8 = validHeader;
+        badUtf8[badUtf8.size() - 2] = static_cast<char>(0xff);
+        assertRejectParity(RawFrame(badUtf8), "invalid UTF-8");
+    }
+    // Unsupported protocol version -> UnsupportedProtocol
+    {
+        std::string h = validHeader;
+        Replace(h, "\"protocol\":2", "\"protocol\":99");
+        assertRejectParity(RawFrame(h), "unsupported protocol");
+    }
+    // Wrong ABI
+    {
+        std::string h = validHeader;
+        Replace(h, "\"abi\":1", "\"abi\":2");
+        assertRejectParity(RawFrame(h), "wrong abi");
+    }
+    // Non-event kind
+    {
+        std::string h = validHeader;
+        Replace(h, "\"kind\":\"event\"", "\"kind\":\"result\"");
+        assertRejectParity(RawFrame(h), "non-event kind");
+    }
+    // Unknown kind
+    {
+        std::string h = validHeader;
+        Replace(h, "\"kind\":\"event\"", "\"kind\":\"bogus\"");
+        assertRejectParity(RawFrame(h), "unknown kind");
+    }
+    // Unknown envelope key
+    {
+        std::string h = validHeader;
+        Replace(h, "\"protocol\":2", "\"extra\":1,\"protocol\":2");
+        assertRejectParity(RawFrame(h), "unknown envelope key");
+    }
+    // Duplicate envelope key
+    {
+        std::string h = validHeader;
+        Replace(h, "\"protocol\":2", "\"protocol\":2,\"protocol\":2");
+        assertRejectParity(RawFrame(h), "duplicate envelope key");
+    }
+    // Mismatched requestId vs inferenceId
+    {
+        std::string h = validHeader;
+        Replace(h, "\"requestId\":21", "\"requestId\":22");
+        assertRejectParity(RawFrame(h), "mismatched requestId");
+    }
+    // Duplicate payload key
+    {
+        std::string h = validHeader;
+        Replace(h, "\"tokenId\":1008", "\"tokenId\":1008,\"tokenId\":1008");
+        assertRejectParity(RawFrame(h), "duplicate payload key");
+    }
+    // Unknown payload key
+    {
+        std::string h = validHeader;
+        Replace(h, "\"tokenId\":1008", "\"tokenId\":1008,\"bogus\":1");
+        assertRejectParity(RawFrame(h), "unknown payload key");
+    }
+    // Missing payload key
+    {
+        std::string h = validHeader;
+        Replace(h, ",\"tokenId\":1008", "");
+        assertRejectParity(RawFrame(h), "missing payload key");
+    }
+    // Oversized token frame
+    {
+        wire::Limits tight = limits;
+        tight.maxTokenFrameBytes = static_cast<uint32_t>(validTokBytes.size() - 1);
+        assertRejectParity(validTokBytes, "oversized token frame", tight);
+
+        std::vector<std::byte> ignored;
+        Expect(!wire::encode_event_frame(tok, ignored, error, tight) && error.code == wire::ErrorCode::ProtocolError,
+               "encode_event_frame must reject token exceeding maxTokenFrameBytes");
+        Expect(!wire::validate_event(tok, error, tight) && error.code == wire::ErrorCode::ProtocolError,
+               "validate_event must reject token exceeding maxTokenFrameBytes");
+    }
+    // Whitespace-padded token frame whose minified size fits within maxTokenFrameBytes
+    {
+        std::string paddedHeader = validHeader;
+        paddedHeader.insert(1, 900, ' ');
+        const auto raw = RawFrame(paddedHeader);
+        Expect(raw.size() > limits.maxTokenFrameBytes, "whitespace-padded frame should exceed maxTokenFrameBytes raw");
+        wire::Event parsed;
+        Success(wire::decode_event_frame(raw, parsed, error, limits), error);
+        Expect(parsed.kind == wire::EventKind::Token && parsed.tokenId == tok.tokenId,
+               "whitespace-padded token frame should decode when minified size fits");
+    }
+}
+
 int main() {
     const std::pair<const char*, void (*)()> tests[]{
         {"versions and stable names", TestVersionsAndNames},
@@ -1784,6 +2218,7 @@ int main() {
         {"decode batching opt-in, strict schema and exact bounds", TestDecodeBatchingConfiguration},
         {"prefix and strict envelope", TestPrefixAndEnvelope},
         {"little endian token attachment", TestLittleEndianTokens},
+        {"bulk token codec wire parity and negative rejection", TestBulkTokenCodecWireParityAndNegativeRejection},
         {"all supported commands", TestAllCommands},
         {"model backends and capability compatibility", TestModelCapabilities},
         {"optional prefill-only mode and strict schema", TestPrefillOnlyExtension},
@@ -1801,9 +2236,11 @@ int main() {
         {"optional runtime memory states, exact integers and invariants", TestRuntimeMemory},
         {"optional vision chat encode/apply protocol round-trip", TestVisionChatExtension},
         {"optional state transfer protocol and shm round-trip", TestStateTransferExtension},
+        {"shared memory reusable prefault worker pool (>=16 MiB)", TestSharedMemoryPrefaultPool},
         {"optional toolCallGuard and summary stopTokenId protocol round-trip", TestToolCallGuardAndStopTokenIdExtension},
         {"optional engine telemetry capability, model metadata and event round-trip", TestEngineTelemetryExtension},
         {"direct validation error parity and 10k token benchmark", TestDirectValidationErrorParityAndTokenBenchmark},
+        {"fused direct event frame wire path parity", TestDirectEventFrameWirePath},
     };
     for (const auto& test : tests) {
         try {

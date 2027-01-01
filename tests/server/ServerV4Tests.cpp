@@ -15,6 +15,7 @@
 #include "server/WorkerPool.hpp"
 #include "server/ServerJson.hpp"
 #include "ipc/SharedMemorySegment.hpp"
+#include "utils/ModelSpec.hpp"
 
 #ifdef _WIN32
 #include <Windows.h>
@@ -859,7 +860,7 @@ void TestModelSpecBackendInference() {
 
     const auto q35Nf4 = writeJson("q35_nf4", "config.json", R"({
         "model_type": "qwen3_5",
-        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true},
+        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": "float16"},
         "text_config": {"hidden_size": 1024, "num_hidden_layers": 24, "vocab_size": 248320},
         "vision_config": {"depth": 12, "hidden_size": 768, "out_hidden_size": 1024}
     })");
@@ -868,14 +869,20 @@ void TestModelSpecBackendInference() {
 
     const auto q35Bf16 = writeJson("q35_bf16", "config.json", R"({
         "model_type": "qwen3_5",
-        "text_config": {"hidden_size": 2560, "num_hidden_layers": 32, "vocab_size": 248320}
+        "text_config": {
+            "hidden_size": 2560, "num_attention_heads": 16, "num_key_value_heads": 4,
+            "head_dim": 256, "num_hidden_layers": 32, "intermediate_size": 9216,
+            "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
+            "vocab_size": 248320
+        }
     })");
     Expect(InferServerBackendFromModelDir(q35Bf16) == std::optional<std::string>("qwen35_bf16"),
            "Qwen3.5 BF16 should infer qwen35_bf16");
 
     const auto q3Nf4 = writeJson("q3_nf4", "config.json", R"({
         "model_type": "qwen3",
-        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true},
+        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": "float16"},
         "hidden_size": 1024, "num_hidden_layers": 28, "vocab_size": 151936
     })");
     Expect(InferServerBackendFromModelDir(q3Nf4) == std::optional<std::string>("qwen3_nf4"),
@@ -891,7 +898,7 @@ void TestModelSpecBackendInference() {
 
     const auto dgNf4 = writeJson("dg_nf4", "config.json", R"({
         "model_type": "diffusion_gemma",
-        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true, "bnb_4bit_quant_type": "nf4"},
+        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": "bfloat16"},
         "canvas_length": 256,
         "text_config": {"hidden_size": 2816, "num_hidden_layers": 30, "vocab_size": 262144},
         "vision_config": {"hidden_size": 1152}
@@ -929,13 +936,13 @@ void TestModelSpecBackendInference() {
 
     for (const char* q4Type : {"qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"}) {
         const auto q4Dir = writeJson(std::string("q4_") + q4Type, "config.json",
-            std::string(R"({"model_type":")") + q4Type + R"(","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true},"hidden_size":2048,"num_hidden_layers":48,"vocab_size":151936})");
+            std::string(R"({"model_type":")") + q4Type + R"(","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true,"bnb_4bit_quant_type":"nf4","bnb_4bit_compute_dtype":"float16"},"hidden_size":2560,"num_hidden_layers":48,"vocab_size":151936})");
         Expect(InferServerBackendFromModelDir(q4Dir) == std::optional<std::string>("qwen4exp_nf4"),
                std::string("Qwen4 variant should infer qwen4exp_nf4: ") + q4Type);
     }
 
     const auto q4Bf16 = writeJson("q4_bf16", "config.json",
-        R"({"model_type":"qwen4_moe","hidden_size":2048,"num_hidden_layers":48,"vocab_size":151936})");
+        R"({"model_type":"qwen4_moe","hidden_size":2560,"num_hidden_layers":48,"vocab_size":151936})");
     Expect(!InferServerBackendFromModelDir(q4Bf16).has_value(),
            "Non-NF4 qwen4_moe must be rejected by server backend inference");
 
@@ -950,6 +957,59 @@ void TestModelSpecBackendInference() {
     const auto tts = writeJson("tts", "config.json", R"({"model_type": "qwen3_tts"})");
     Expect(InferServerBackendFromModelDir(tts) == std::optional<std::string>("qwen3_tts"),
            "Qwen3-TTS should infer qwen3_tts");
+
+    // Unified ModelSpec quantization policy enforcement in InferServerBackendFromModelDir:
+    const auto q3BadBnb = writeJson("q3_bad_bnb_bf16", "config.json", R"({
+        "model_type": "qwen3",
+        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": "bfloat16"},
+        "hidden_size": 1024, "num_hidden_layers": 28, "vocab_size": 151936
+    })");
+    Expect(!InferServerBackendFromModelDir(q3BadBnb).has_value(),
+           "Qwen3 BNB4 with bfloat16 compute must be rejected by server backend inference");
+
+    const auto q3BadMlxGs = writeJson("q3_bad_mlx_gs", "config.json", R"({
+        "model_type": "qwen3",
+        "quantization": {"bits": 4, "group_size": 16, "mode": "affine"},
+        "hidden_size": 1024, "num_hidden_layers": 28, "vocab_size": 151936
+    })");
+    Expect(!InferServerBackendFromModelDir(q3BadMlxGs).has_value(),
+           "Qwen3 MLX with invalid group_size=16 must be rejected by server backend inference");
+
+    const auto q35NonExact = writeJson("q35_non_exact", "config.json", R"({
+        "model_type": "qwen3_5",
+        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": "float16"},
+        "text_config": {"hidden_size": 2560, "num_hidden_layers": 32, "vocab_size": 248320}
+    })");
+    Expect(!InferServerBackendFromModelDir(q35NonExact).has_value(),
+           "Non-exact Qwen3.5 hybrid spec must be rejected by server backend inference");
+
+    const auto ttsQuant = writeJson("tts_quant", "config.json", R"({
+        "model_type": "qwen3_tts",
+        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": "float16"}
+    })");
+    Expect(!InferServerBackendFromModelDir(ttsQuant).has_value(),
+           "Quantized Qwen3-TTS must be rejected by server backend inference");
+
+    const auto voxQuant = writeJson("vox_quant", "config.json", R"({
+        "architecture": "voxcpm2",
+        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": "float16"}
+    })");
+    Expect(!InferServerBackendFromModelDir(voxQuant).has_value(),
+           "Quantized VoxCPM2 must be rejected by server backend inference");
+
+    const auto asrBnb = writeJson("asr_bnb", "config.json", R"({
+        "model_type": "qwen3_asr",
+        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": "float16"}
+    })");
+    Expect(InferServerBackendFromModelDir(asrBnb) == std::optional<std::string>("qwen3_asr"),
+           "Qwen3-ASR with valid BNB4 NF4 float16 must infer qwen3_asr");
+
+    const auto asrBnbBf16 = writeJson("asr_bnb_bf16", "config.json", R"({
+        "model_type": "qwen3_asr",
+        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": "bfloat16"}
+    })");
+    Expect(!InferServerBackendFromModelDir(asrBnbBf16).has_value(),
+           "Qwen3-ASR with BNB4 bfloat16 compute must be rejected");
 }
 
 void TestCliUsageAlignmentModelIdAndResolution() {
@@ -1221,7 +1281,7 @@ void TestCliUsageAlignmentModelIdAndResolution() {
     std::filesystem::create_directories(q4Dir, ec);
     {
         std::ofstream ofs(q4Dir / "config.json", std::ios::binary | std::ios::trunc);
-        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true},"hidden_size":2048,"num_hidden_layers":48,"vocab_size":151936})";
+        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true,"bnb_4bit_quant_type":"nf4","bnb_4bit_compute_dtype":"float16"},"hidden_size":2560,"num_hidden_layers":48,"vocab_size":151936})";
     }
     const auto cfgPath = base / "aila-server.json";
     {
@@ -1483,7 +1543,7 @@ void TestDFlash2RelativePathResolution() {
     std::filesystem::create_directories(q4Dir, ec);
     {
         std::ofstream ofs(q4Dir / "config.json", std::ios::binary | std::ios::trunc);
-        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true},"hidden_size":2048,"num_hidden_layers":48,"vocab_size":151936})";
+        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true,"bnb_4bit_quant_type":"nf4","bnb_4bit_compute_dtype":"float16"},"hidden_size":2560,"num_hidden_layers":48,"vocab_size":151936})";
     }
     const auto dfDir = base / "models" / "Qwen4-35B-A3B-Dflash2";
     std::filesystem::create_directories(dfDir, ec);
@@ -1683,7 +1743,7 @@ void TestProcessPriorityConfigAndPrecedence() {
     std::filesystem::create_directories(q4Dir, ec);
     {
         std::ofstream ofs(q4Dir / "config.json", std::ios::binary | std::ios::trunc);
-        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true},"hidden_size":2048,"num_hidden_layers":48,"vocab_size":151936})";
+        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true,"bnb_4bit_quant_type":"nf4","bnb_4bit_compute_dtype":"float16"},"hidden_size":2560,"num_hidden_layers":48,"vocab_size":151936})";
     }
     const auto cfgPath = base / "aila-server.json";
     {
@@ -1886,7 +1946,7 @@ void TestDpDevicesConfigAndPrecedence() {
     std::filesystem::create_directories(q4Dir, ec);
     {
         std::ofstream ofs(q4Dir / "config.json", std::ios::binary | std::ios::trunc);
-        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true},"hidden_size":2048,"num_hidden_layers":48,"vocab_size":151936})";
+        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true,"bnb_4bit_quant_type":"nf4","bnb_4bit_compute_dtype":"float16"},"hidden_size":2560,"num_hidden_layers":48,"vocab_size":151936})";
     }
     const auto cfgPath = base / "aila-server.json";
     {
@@ -1962,7 +2022,7 @@ void TestPdDevicesConfigAndPrecedence() {
     fs::create_directories(modelDir, initEc);
     {
         std::ofstream ofs(modelDir / "config.json", std::ios::binary | std::ios::trunc);
-        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true},"hidden_size":2048,"num_hidden_layers":48,"vocab_size":151936})";
+        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true,"bnb_4bit_quant_type":"nf4","bnb_4bit_compute_dtype":"float16"},"hidden_size":2560,"num_hidden_layers":48,"vocab_size":151936})";
     }
     const auto fakeWorker = dir / "AilaFakeWorker.exe";
     { std::ofstream ofs(fakeWorker, std::ios::binary | std::ios::trunc); ofs << "stub"; }
@@ -2729,6 +2789,277 @@ void TestTelemetryMutexDecouplingAndHealthFields() {
     }
 }
 
+void TestTelemetryConsumerLeaseAndDeltaReset() {
+    using namespace aila::server;
+    using namespace std::chrono_literals;
+
+    const auto waitUntil = [](const std::function<bool()>& pred,
+                              std::chrono::milliseconds timeout = std::chrono::milliseconds(2000)) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (!pred()) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return true;
+    };
+
+    // 1. Consumer lease wake/pause transitions, startup baseline, and delta reset on resume.
+    {
+        ServerTelemetryCollector collector;
+        std::atomic<int> sampleCount{0};
+        std::atomic<int> resetCount{0};
+
+        TelemetrySamplerHooks hooks;
+        hooks.sample = [&]() -> HardwareSnapshot {
+            const int n = ++sampleCount;
+            HardwareSnapshot hw;
+            hw.gpuName = "Intel Arc A770 Test";
+            hw.vramTotalBytes = 16ULL << 30;
+            hw.vramUsedBytes = 4ULL << 30;
+            hw.cpuPhysicalCores = 12;
+            hw.cpuLogicalCores = 24;
+            hw.cpuPct = 10.0 + static_cast<double>(n);
+            hw.ramTotalBytes = 64ULL << 30;
+            hw.ramUsedBytes = 16ULL << 30;
+            hw.ramAvailBytes = 48ULL << 30;
+            hw.gpuLoadPct = 25.0;
+            return hw;
+        };
+        hooks.resetBaselines = [&]() {
+            ++resetCount;
+        };
+
+        collector.ConfigureTelemetrySamplingForTest(25ms, 90ms, std::move(hooks));
+        collector.StartTelemetrySampling(
+            []() { return 42.0; },
+            []() { return std::vector<std::string>{}; },
+            false);
+
+        // Must capture exactly 1 startup baseline sample and then pause while idle.
+        Expect(waitUntil([&] { return collector.IsTelemetrySamplingPaused(); }),
+               "Telemetry collector must pause after startup baseline when no consumer polls");
+        Expect(sampleCount.load() == 1, "Startup must capture exactly 1 baseline sample before pausing");
+        Expect(resetCount.load() == 0, "Startup baseline must not invoke ResetBaselines");
+
+        std::this_thread::sleep_for(80ms);
+        Expect(sampleCount.load() == 1,
+               "Paused telemetry collector must execute zero samples while no consumer polls");
+
+        // First consumer poll returns populated startup metadata and wakes the collector.
+        TelemetrySnapshot snap;
+        collector.PopulateSnapshot(snap, {}, {}, 0);
+        Expect(snap.latestHardware.gpuName == "Intel Arc A770 Test",
+               "Startup baseline must populate gpuName before first consumer poll");
+        Expect(snap.latestHardware.vramTotalBytes == (16ULL << 30),
+               "Startup baseline must populate vramTotalBytes before first consumer poll");
+        Expect(snap.latestHardware.cpuPhysicalCores == 12 && snap.latestHardware.cpuLogicalCores == 24,
+               "Startup baseline must populate CPU core counts before first consumer poll");
+        Expect(snap.configuredCpuThreads == 6,
+               "Startup baseline must populate configuredCpuThreads before first consumer poll");
+
+        // Collector must wake immediately, reset delta baselines once, and resume periodic sampling.
+        Expect(waitUntil([&] { return sampleCount.load() >= 4; }),
+               "PopulateSnapshot must wake paused telemetry collector and resume periodic sampling");
+        Expect(resetCount.load() == 1,
+               "Resuming from idle must call ResetBaselines exactly once (not on every active tick)");
+
+        TelemetrySnapshot activeSnap;
+        collector.PopulateSnapshot(activeSnap, {}, {}, 0);
+        const Json::Value json = ServerTelemetryCollector::SerializeTelemetrySnapshot(activeSnap);
+        Expect(json.isObject() && json.isMember("hardware") && json.isMember("history"),
+               "Active /api/telemetry JSON must contain hardware and history fields");
+        Expect(json["history"].isObject() && json["history"]["cpu_pct"].isArray() &&
+               json["history"]["cpu_pct"].size() >= 3,
+               "Active sampling must accumulate telemetry history points");
+
+        // Once the consumer stops polling and the lease expires, sampling must pause again.
+        Expect(waitUntil([&] { return collector.IsTelemetrySamplingPaused(); }),
+               "Telemetry collector must pause again after consumer lease expires");
+        const int samplesAtPause = sampleCount.load();
+        std::this_thread::sleep_for(80ms);
+        Expect(sampleCount.load() == samplesAtPause,
+               "Telemetry collector must not sample after lease expiry pause");
+
+        // Second wake must trigger a second delta baseline reset.
+        TelemetrySnapshot wakeSnap;
+        collector.PopulateSnapshot(wakeSnap, {}, {}, 0);
+        Expect(waitUntil([&] { return sampleCount.load() > samplesAtPause; }),
+               "Second PopulateSnapshot must wake collector from idle pause");
+        Expect(resetCount.load() == 2,
+               "Second resume from idle must reset delta baselines again");
+
+        collector.StopTelemetrySampling();
+    }
+
+    // 2. Host SystemTelemetrySampler::ResetBaselines clears delta state for the next sample.
+    {
+        SystemTelemetrySampler sampler;
+        (void)sampler.Sample();
+        std::this_thread::sleep_for(60ms);
+        (void)sampler.Sample();
+        sampler.ResetBaselines();
+        const HardwareSnapshot afterReset = sampler.Sample();
+        Expect(afterReset.cpuPct == 0.0,
+               "First Sample() after ResetBaselines must not emit a stale CPU delta");
+        Expect(!afterReset.diskReadMbS.has_value() && !afterReset.diskWriteMbS.has_value(),
+               "First Sample() after ResetBaselines must not emit stale disk throughput deltas");
+        Expect(!afterReset.gpuLoadPct.has_value(),
+               "First Sample() after ResetBaselines must not emit a stale GPU load delta");
+    }
+}
+
+#ifdef __linux__
+void TestTelemetryDrmFdinfoCacheAndReuseGuards() {
+    using namespace aila::server;
+    using namespace std::chrono_literals;
+
+    struct FakeFdEntry {
+        struct stat st{};
+        DrmFdinfoSample fdinfo;
+        bool isDrmDevice = false;
+    };
+
+    auto makeDrmStat = [](unsigned minorNum) {
+        struct stat st{};
+        st.st_mode = S_IFCHR | 0660;
+        st.st_rdev = makedev(226, minorNum);
+        return st;
+    };
+    auto makeNonDrmCharStat = []() {
+        struct stat st{};
+        st.st_mode = S_IFCHR | 0666;
+        st.st_rdev = makedev(1, 3); // /dev/null
+        return st;
+    };
+    auto makeFanotifyLikeStat = []() {
+        struct stat st{};
+        st.st_mode = S_IFREG | 0600;
+        st.st_rdev = 0;
+        return st;
+    };
+    auto makeXeSample = [](const std::string& pdev, const std::string& clientId,
+                           uint64_t cycles, uint64_t totalCycles) {
+        DrmFdinfoSample s;
+        s.isDrm = true;
+        s.pdev = pdev;
+        s.clientId = clientId;
+        DrmEngineCounters c;
+        c.cycles = cycles;
+        c.totalCycles = totalCycles;
+        c.hasCycles = true;
+        c.hasTotalCycles = true;
+        s.counters["rcs"] = c;
+        return s;
+    };
+
+    std::map<std::pair<std::string, std::string>, FakeFdEntry> procTable;
+    int enumerateCalls = 0;
+    int statCalls = 0;
+    int fdinfoReads = 0;
+    int missingFdinfoReads = 0;
+    int nonDrmFdinfoReads = 0;
+
+    DrmFdProbeOps ops;
+    ops.enumerateProcFds = [&](const DrmFdProbeOps::EnumerateCallback& cb) -> bool {
+        ++enumerateCalls;
+        for (const auto& [key, entry] : procTable) {
+            cb(key.first, key.second, entry.st);
+        }
+        return true;
+    };
+    ops.statFd = [&](std::string_view pid, std::string_view fd, struct stat& st) -> bool {
+        ++statCalls;
+        const auto it = procTable.find({std::string(pid), std::string(fd)});
+        if (it == procTable.end()) return false;
+        st = it->second.st;
+        return true;
+    };
+    ops.readFdinfo = [&](std::string_view pid, std::string_view fd, DrmFdinfoSample& sample) -> bool {
+        ++fdinfoReads;
+        const auto it = procTable.find({std::string(pid), std::string(fd)});
+        if (it == procTable.end()) {
+            ++missingFdinfoReads;
+            return false;
+        }
+        if (!it->second.isDrmDevice) ++nonDrmFdinfoReads;
+        sample = it->second.fdinfo;
+        return true;
+    };
+
+    const std::string targetPci = "0000:03:00.0";
+    procTable[{"1001", "5"}] = FakeFdEntry{makeDrmStat(128), makeXeSample(targetPci, "42", 1000, 10000), true};
+    procTable[{"1002", "6"}] = FakeFdEntry{makeDrmStat(129), makeXeSample("0000:09:00.0", "77", 500, 10000), true};
+    procTable[{"1003", "7"}] = FakeFdEntry{makeFanotifyLikeStat(), DrmFdinfoSample{}, false};
+
+    DrmFdinfoCache cache(ops, 20000ms);
+    const auto t0 = DrmFdinfoCache::Clock::time_point{100s};
+    DrmClientEngineMap prevEngines;
+    Expect(cache.Sample(targetPci, t0, prevEngines), "Initial DRM discovery must succeed");
+    Expect(enumerateCalls == 1 && cache.FullDiscoveryCount() == 1,
+           "Initial sample must run one full /proc discovery sweep");
+    Expect(cache.CachedTargetCount() == 1,
+           "Only DRM FDs matching target GPU PCI address should be cached");
+    Expect(prevEngines.size() == 1 && prevEngines.count("42") == 1,
+           "Initial discovery must populate matching DRM client counters");
+    Expect(nonDrmFdinfoReads == 0,
+           "Full discovery must never open fdinfo for non-DRM descriptors");
+
+    // Cache hit within rescan interval: direct fdinfo read, zero /proc walks.
+    procTable[{"1001", "5"}].fdinfo = makeXeSample(targetPci, "42", 3500, 15000);
+    DrmClientEngineMap currEngines;
+    Expect(cache.Sample(targetPci, t0 + 1s, currEngines), "Cached DRM sample must succeed");
+    Expect(enumerateCalls == 1, "Active tick within rescan interval must not walk /proc");
+    Expect(cache.DirectReadCount() == 1, "Active tick must read cached DRM fdinfo directly");
+    const double loadPct = ComputeDrmEngineLoadPct(prevEngines, currEngines, 1000000000ULL);
+    Expect(std::abs(loadPct - 50.0) < 1e-6, "Cached DRM fdinfo delta must compute accurate 50% load");
+
+    // FD reuse guard: cached (1001, 5) reused as non-DRM descriptor (fanotify / /dev/null) must
+    // be rejected by IsTelemetryDrmDevice() WITHOUT reading fdinfo, evicted, and trigger rediscovery.
+    procTable[{"1001", "5"}] = FakeFdEntry{makeNonDrmCharStat(), DrmFdinfoSample{}, false};
+    procTable[{"2001", "8"}] = FakeFdEntry{makeDrmStat(128), makeXeSample(targetPci, "99", 2000, 20000), true};
+    DrmClientEngineMap afterReuse;
+    Expect(cache.Sample(targetPci, t0 + 2s, afterReuse), "Sample after FD reuse must succeed");
+    Expect(nonDrmFdinfoReads == 0,
+           "IsTelemetryDrmDevice reuse guard must prevent opening fdinfo on reused non-DRM FDs");
+    Expect(enumerateCalls == 2,
+           "Evicting the last cached DRM entry must trigger immediate rediscovery");
+    Expect(cache.CachedTargetCount() == 1 && afterReuse.count("99") == 1,
+           "Rediscovery after cache exhaustion must find replacement DRM FD");
+
+    // Closed FD eviction: statFd returns false -> evict without reading fdinfo, trigger rediscovery.
+    const uint64_t directReadsBeforeClose = cache.DirectReadCount();
+    procTable.erase({"2001", "8"});
+    DrmClientEngineMap afterClose;
+    Expect(cache.Sample(targetPci, t0 + 3s, afterClose), "Sample after FD close must succeed");
+    Expect(cache.DirectReadCount() == directReadsBeforeClose && missingFdinfoReads == 0,
+           "Closed cached FD must be evicted on stat failure without reading fdinfo");
+    Expect(enumerateCalls == 3 && cache.CachedTargetCount() == 0 && afterClose.empty(),
+           "Evicting closed final entry must rediscover and leave cache empty when no clients exist");
+
+    // Steady-state empty cache must NOT walk /proc on every 1 Hz tick.
+    DrmClientEngineMap idleEmpty;
+    Expect(cache.Sample(targetPci, t0 + 4s, idleEmpty), "Empty steady-state sample must succeed");
+    Expect(cache.Sample(targetPci, t0 + 15s, idleEmpty), "Empty steady-state sample within interval must succeed");
+    Expect(enumerateCalls == 3,
+           "Empty steady-state cache must wait for periodic rescan interval before walking /proc");
+
+    // Periodic rescan interval elapses (20s after t0 + 3s): discovers newly launched GPU process.
+    procTable[{"3001", "9"}] = FakeFdEntry{makeDrmStat(128), makeXeSample(targetPci, "123", 4000, 40000), true};
+    DrmClientEngineMap afterPeriodic;
+    Expect(cache.Sample(targetPci, t0 + 23s, afterPeriodic), "Periodic rescan sample must succeed");
+    Expect(enumerateCalls == 4, "Periodic rescan must run once rescan interval elapses");
+    Expect(cache.CachedTargetCount() == 1 && afterPeriodic.count("123") == 1,
+           "Periodic rescan must discover newly started GPU process");
+
+    // Mismatched drm-pdev eviction: cached FD now points to a different GPU's DRM device.
+    procTable[{"3001", "9"}].fdinfo = makeXeSample("0000:09:00.0", "123", 5000, 50000);
+    DrmClientEngineMap afterPdevMismatch;
+    Expect(cache.Sample(targetPci, t0 + 24s, afterPdevMismatch), "Sample after pdev mismatch must succeed");
+    Expect(enumerateCalls == 5 && cache.CachedTargetCount() == 0 && afterPdevMismatch.empty(),
+           "Cached entry with mismatched drm-pdev must be evicted immediately");
+}
+#endif
+
 namespace {
 // Minimal in-process mock InferenceTransport for direct CPU WorkerPool unit tests.
 class MockWorkerTransport final : public aila::runtime::InferenceTransport {
@@ -3405,6 +3736,207 @@ void TestMuseGlimmerAndMistralLarge5Inference() {
            "EnvCatalog must allow AILA_MG_* and AILA_ML5_* keys");
 }
 
+void TestDory2ModelSpecBackendCatalogAndEnv() {
+    using namespace aila::server;
+    using namespace aila::runtime;
+
+    aila::test::ScopedTempDir tempDirGuard("aila_dory2_server_test");
+    const auto& tempDir = tempDirGuard.path();
+    const auto bf16Dir = tempDir / "dory2_bf16";
+    const auto mlxDir = tempDir / "dory2_mlx";
+    const auto badQuantDir = tempDir / "dory2_bad_quant";
+    const auto badGroupDir = tempDir / "dory2_bad_group";
+    std::filesystem::create_directories(bf16Dir);
+    std::filesystem::create_directories(mlxDir);
+    std::filesystem::create_directories(badQuantDir);
+    std::filesystem::create_directories(badGroupDir);
+
+    // 1. parse_dory2 via load_from_dir with layer_types (BF16).
+    {
+        std::ofstream(bf16Dir / "config.json") << R"({
+            "model_type": "dory2",
+            "architectures": ["Dory2ForCausalLM"],
+            "hidden_size": 3072,
+            "intermediate_size": 12288,
+            "head_dim": 128,
+            "num_hidden_layers": 6,
+            "num_attention_heads": 24,
+            "num_key_value_heads": 8,
+            "rms_norm_eps": 1e-5,
+            "vocab_size": 131072,
+            "tie_word_embeddings": true,
+            "max_position_embeddings": 65536,
+            "linear_num_value_heads": 96,
+            "linear_value_head_dim": 32,
+            "linear_num_key_heads": 8,
+            "linear_key_head_dim": 64,
+            "linear_conv_kernel_dim": 4,
+            "linear_num_householder": 3,
+            "n_input_layers": 2,
+            "n_recurrent_layers": 2,
+            "n_output_layers": 2,
+            "n_recurrent_loops": 4,
+            "loop_conditioning_hidden_size": 256,
+            "loop_conditioning_max_loops": 4,
+            "loop_adapter_rank": 128,
+            "loop_input_mixing": false,
+            "recurrent_kv_cache_mode": "last_loop",
+            "bos_token_id": 1,
+            "eos_token_id": 11,
+            "layer_types": ["linear_attention", "full_attention", "mlp", "linear_attention", "full_attention", "unknown_block"]
+        })";
+    }
+    {
+        ModelSpec spec;
+        std::string err;
+        Expect(aila::modelspec::load_from_dir(bf16Dir.string(), spec, &err),
+               "load_from_dir must parse Dory2 BF16 config.json (err: " + err + ")");
+        Expect(spec.family == ModelFamily::Dory2 && spec.model_type == "dory2",
+               "Dory2 config must resolve to ModelFamily::Dory2");
+        Expect(!spec.is_quantized(), "Unquantized Dory2 config must report !is_quantized()");
+        const auto& cfg = spec.dory2;
+        Expect(cfg.hidden_size == 3072 && cfg.intermediate_size == 12288 && cfg.head_dim == 128 &&
+               cfg.num_hidden_layers == 6 && cfg.num_attention_heads == 24 && cfg.num_key_value_heads == 8 &&
+               cfg.vocab_size == 131072 && cfg.tie_word_embeddings && cfg.max_position_embeddings == 65536,
+               "Dory2 core geometry fields mismatch");
+        Expect(cfg.linear_num_value_heads == 96 && cfg.linear_value_head_dim == 32 &&
+               cfg.linear_num_key_heads == 8 && cfg.linear_key_head_dim == 64 &&
+               cfg.linear_conv_kernel_dim == 4 && cfg.linear_num_householder == 3,
+               "Dory2 linear-attention fields mismatch");
+        Expect(cfg.n_input_layers == 2 && cfg.n_recurrent_layers == 2 && cfg.n_output_layers == 2 &&
+               cfg.n_recurrent_loops == 4 && cfg.loop_conditioning_hidden_size == 256 &&
+               cfg.loop_conditioning_max_loops == 4 && cfg.loop_adapter_rank == 128 &&
+               !cfg.loop_input_mixing && cfg.recurrent_kv_cache_mode == "last_loop" &&
+               cfg.bos_token_id == 1 && cfg.eos_token_id == 11,
+               "Dory2 recurrent loop fields mismatch");
+        Expect(cfg.layer_pattern == "M*-M*?",
+               "Dory2 layer_types mapping mismatch: got '" + cfg.layer_pattern + "'");
+    }
+
+    // 2. parse_dory2 via load_from_dir with block_types fallback (MLX affine group_size=64).
+    {
+        std::ofstream(mlxDir / "config.json") << R"({
+            "model_type": "dory2",
+            "architectures": ["Dory2ForCausalLM"],
+            "hidden_size": 3072,
+            "num_hidden_layers": 4,
+            "block_types": ["mlp", "linear_attention", "full_attention", "mlp"],
+            "quantization": {"group_size": 64, "bits": 4}
+        })";
+        ModelSpec spec;
+        std::string err;
+        Expect(aila::modelspec::load_from_dir(mlxDir.string(), spec, &err),
+               "load_from_dir must parse Dory2 MLX config.json (err: " + err + ")");
+        Expect(spec.family == ModelFamily::Dory2 && spec.is_mlx_affine() &&
+               spec.quantization.bits == 4 && spec.quantization.group_size == 64,
+               "Dory2 MLX affine quantization fields mismatch");
+        Expect(spec.dory2.layer_pattern == "-M*-",
+               "Dory2 block_types mapping mismatch: got '" + spec.dory2.layer_pattern + "'");
+    }
+
+    // 3. InferServerBackendFromModelDir for dory2_bf16, dory2_mlx, and invalid quantizations.
+    {
+        std::ofstream(badQuantDir / "config.json") << R"({
+            "model_type": "dory2",
+            "quantization_config": {"quant_method": "bitsandbytes", "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": "float16", "load_in_4bit": true}
+        })";
+        std::ofstream(badGroupDir / "config.json") << R"({
+            "model_type": "dory2",
+            "quantization": {"group_size": 32, "bits": 4}
+        })";
+
+        std::string detail;
+        const auto bf16Backend = InferServerBackendFromModelDir(bf16Dir, &detail);
+        Expect(bf16Backend.has_value() && *bf16Backend == "dory2_bf16",
+               "InferServerBackendFromModelDir must detect dory2_bf16 (got: " + detail + ")");
+
+        const auto mlxBackend = InferServerBackendFromModelDir(mlxDir, &detail);
+        Expect(mlxBackend.has_value() && *mlxBackend == "dory2_mlx",
+               "InferServerBackendFromModelDir must detect dory2_mlx (got: " + detail + ")");
+
+        detail.clear();
+        const auto nf4Backend = InferServerBackendFromModelDir(badQuantDir, &detail);
+        Expect(!nf4Backend.has_value() && detail.find("bitsandbytes") != std::string::npos,
+               "InferServerBackendFromModelDir must reject Dory2 NF4 quantization (got: " + detail + ")");
+
+        detail.clear();
+        const auto badGsBackend = InferServerBackendFromModelDir(badGroupDir, &detail);
+        Expect(!badGsBackend.has_value() && detail.find("group_size=64") != std::string::npos,
+               "InferServerBackendFromModelDir must reject Dory2 MLX group_size!=64");
+    }
+
+    // 4. BackendCatalog descriptors & BuildApiConfigPayload JSON exposure for dory2_bf16 and dory2_mlx.
+    {
+        Expect(IsValidBackend(std::string(kBackendDory2Bf16)) && IsValidBackend(std::string(kBackendDory2Mlx)),
+               "IsValidBackend must accept dory2_bf16 and dory2_mlx");
+        for (const std::string_view id : {kBackendDory2Bf16, kBackendDory2Mlx}) {
+            const auto* desc = FindBackend(id);
+            Expect(desc != nullptr, "BackendCatalog missing " + std::string(id));
+            Expect(desc->modality == BackendModality::Llm &&
+                   desc->family == ModelFamily::Dory2 &&
+                   desc->modalityName == "llm" &&
+                   desc->fallbackModelId == "dory2" &&
+                   desc->defaultPrefillChunkSize == 128 &&
+                   desc->prefillChunkEnvVar == "AILA_DORY2_PREFILL_CHUNK" &&
+                   !desc->supportsInt8Kv && !desc->supportsTwoChatCache && !desc->isMoe &&
+                   !desc->supportsContinuousBatching && !desc->supportsDp && !desc->supportsPd &&
+                   desc->usesWorkerV2Load,
+                   "BackendCatalog descriptor mismatch for " + std::string(id));
+        }
+
+        PersistentServerConfig cfg;
+        const Json::Value payload = BuildApiConfigPayload(
+            "aila-server.json", false, false, cfg, cfg, 4095, 4096);
+        bool sawBf16 = false;
+        bool sawMlx = false;
+        for (const auto& entry : payload["backend_catalog"]) {
+            const std::string id = entry["id"].asString();
+            if (id == kBackendDory2Bf16) {
+                sawBf16 = true;
+                Expect(entry["modality"].asString() == "llm" &&
+                       !entry["supports_continuous_batching"].asBool() &&
+                       !entry["is_moe"].asBool(),
+                       "dory2_bf16 JSON backend_catalog entry mismatch");
+            } else if (id == kBackendDory2Mlx) {
+                sawMlx = true;
+                Expect(entry["modality"].asString() == "llm" &&
+                       !entry["supports_continuous_batching"].asBool() &&
+                       !entry["is_moe"].asBool(),
+                       "dory2_mlx JSON backend_catalog entry mismatch");
+            }
+        }
+        Expect(sawBf16 && sawMlx, "BuildApiConfigPayload must expose dory2_bf16 and dory2_mlx");
+    }
+
+    // 5. EnvCatalog AILA_DORY2_* keys and exact Experimental / Test tier classification.
+    {
+        const std::vector<std::pair<std::string, std::string>> expectedTiers = {
+            {"AILA_DORY2_LOOPS", "experimental"},
+            {"AILA_DORY2_KV_CACHE", "experimental"},
+            {"AILA_DORY2_PREFILL_CHUNK", "experimental"},
+            {"AILA_DORY2_L0_GRAPH", "experimental"},
+            {"AILA_DORY2_DISABLE_FUSE", "test"},
+            {"AILA_DORY2_CHECK_FUSE", "test"},
+        };
+        const auto catalogJson = EnvCatalogToJson();
+        std::map<std::string, std::string> actualTiers;
+        for (const auto& item : catalogJson) {
+            const std::string key = item["key"].asString();
+            if (key.rfind("AILA_DORY2_", 0) == 0) {
+                actualTiers[key] = item["tier"].asString();
+            }
+        }
+        Expect(actualTiers.size() == expectedTiers.size(),
+               "Unexpected number of AILA_DORY2_* keys in EnvCatalog");
+        for (const auto& [key, expectedTier] : expectedTiers) {
+            Expect(IsAllowedConfigEnvKey(key), "EnvCatalog must allow " + key);
+            const auto it = actualTiers.find(key);
+            Expect(it != actualTiers.end() && it->second == expectedTier,
+                   "EnvCatalog tier mismatch for " + key + " (expected " + expectedTier + ")");
+        }
+    }
+}
+
 void TestBackendCatalogAndApiConfigPayload() {
     using namespace aila::server;
     using namespace aila::runtime;
@@ -3923,12 +4455,17 @@ int main() {
         TestTelemetryMutexDecouplingAndHealthFields();
         TestSmartCachePolicyAndPersistence();
         TestWorkerPoolSmartCacheSpillRestore();
+        TestTelemetryConsumerLeaseAndDeltaReset();
+#ifdef __linux__
+        TestTelemetryDrmFdinfoCacheAndReuseGuards();
+#endif
         TestWorkerPoolRoutingCacheAndPdRelease();
         TestSseStreamPumpBackpressure();
         TestEnvironmentDeltaHelpers();
         TestVoxCpm2BackendAndHttpParsing();
         TestGlobalResourceConfigAndTiers();
         TestMuseGlimmerAndMistralLarge5Inference();
+        TestDory2ModelSpecBackendCatalogAndEnv();
         TestBackendCatalogAndApiConfigPayload();
         TestBatch2BServerPerformanceContracts();
         TestRestartExitCodeAndWorkerPoolRollback();

@@ -120,7 +120,12 @@ def run_auto_and_config_case(args):
     # Ensure config.json contains BNB NF4 metadata so --backend auto resolves qwen35_nf4.
     write_json(model_dir / "config.json", {
         "model_type": "qwen3_5",
-        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": True},
+        "quantization_config": {
+            "quant_method": "bitsandbytes",
+            "load_in_4bit": True,
+            "bnb_4bit_quant_type": "nf4",
+            "bnb_4bit_compute_dtype": "float16",
+        },
         "text_config": {"hidden_size": 1024, "num_hidden_layers": 24, "vocab_size": 2048},
     })
 
@@ -190,7 +195,8 @@ def run_auto_and_config_case(args):
               f"GET /api/config missing backend_catalog array: {backend_catalog}")
         catalog_by_id = {entry.get("id"): entry for entry in backend_catalog if isinstance(entry, dict)}
         for expected_backend in ("qwen3_nf4", "qwen35_nf4", "qwen4exp_nf4", "muse_glimmer_mlx4",
-                                 "mistral_large5_mxfp4", "diffusion_gemma_nf4", "voxcpm2", "yolo26"):
+                                 "mistral_large5_mxfp4", "dory2_bf16", "dory2_mlx",
+                                 "diffusion_gemma_nf4", "voxcpm2", "yolo26"):
             check(expected_backend in catalog_by_id,
                   f"backend_catalog missing {expected_backend}: {sorted(catalog_by_id)}")
         check(catalog_by_id["voxcpm2"].get("modality") == "tts",
@@ -202,6 +208,10 @@ def run_auto_and_config_case(args):
               f"muse_glimmer_mlx4 backend_catalog capabilities invalid: {catalog_by_id['muse_glimmer_mlx4']}")
         check(catalog_by_id["mistral_large5_mxfp4"].get("supports_continuous_batching") is False,
               f"mistral_large5_mxfp4 backend_catalog capabilities invalid: {catalog_by_id['mistral_large5_mxfp4']}")
+        check(catalog_by_id["dory2_bf16"].get("supports_continuous_batching") is False,
+              f"dory2_bf16 backend_catalog capabilities invalid: {catalog_by_id['dory2_bf16']}")
+        check(catalog_by_id["dory2_mlx"].get("supports_continuous_batching") is False,
+              f"dory2_mlx backend_catalog capabilities invalid: {catalog_by_id['dory2_mlx']}")
         check(catalog_by_id["qwen3_nf4"].get("supports_continuous_batching") is True,
               f"qwen3_nf4 backend_catalog capabilities invalid: {catalog_by_id['qwen3_nf4']}")
 
@@ -318,7 +328,12 @@ def run_timeout_semantics_case(args):
     write_fake_tokenizer(model_dir, "qwen3_nf4")
     write_json(model_dir / "config.json", {
         "model_type": "qwen3",
-        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": True},
+        "quantization_config": {
+            "quant_method": "bitsandbytes",
+            "load_in_4bit": True,
+            "bnb_4bit_quant_type": "nf4",
+            "bnb_4bit_compute_dtype": "float16",
+        },
         "hidden_size": 1024, "num_hidden_layers": 16, "vocab_size": 2048,
     })
 
