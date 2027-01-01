@@ -315,7 +315,38 @@ void TestMediaHelpers() {
     std::string decoded;
     Expect(DecodeBase64Strict("SGVsbG8h", decoded) && decoded == "Hello!", "Base64 decode mismatch");
     Expect(DecodeBase64Strict("YWJj\n", decoded) && decoded == "abc", "Base64 whitespace mismatch");
+    Expect(DecodeBase64Strict(" S G \t V s \r\n b G 8 h ", decoded) && decoded == "Hello!",
+           "Base64 interleaved whitespace mismatch");
+    Expect(DecodeBase64Strict("Zg==", decoded) && decoded == "f", "Base64 double-padding mismatch");
+    Expect(DecodeBase64Strict("Zm8=", decoded) && decoded == "fo", "Base64 single-padding mismatch");
+    Expect(DecodeBase64Strict("Zm8=\r\n \t", decoded) && decoded == "fo",
+           "Base64 trailing whitespace after padding mismatch");
+    Expect(DecodeBase64Strict("Z\ng=\t=", decoded) && decoded == "f",
+           "Base64 whitespace inside padded quartet mismatch");
+    Expect(!DecodeBase64Strict("", decoded), "Empty base64 must fail");
+    Expect(!DecodeBase64Strict(" \t\r\n ", decoded), "Whitespace-only base64 must fail");
     Expect(!DecodeBase64Strict("!!!", decoded), "Invalid base64 must fail");
+    Expect(!DecodeBase64Strict("SGVsbG8", decoded), "Unpadded non-quartet base64 must fail in strict mode");
+    Expect(!DecodeBase64Strict("Zg==AAAA", decoded), "Trailing characters after padding must fail");
+    Expect(!DecodeBase64Strict("Zm8= \n AAAA", decoded), "Trailing characters after padded whitespace must fail");
+    Expect(!DecodeBase64Strict("Zm=8", decoded), "Padding in third char without fourth pad must fail");
+    Expect(!DecodeBase64Strict("=AAA", decoded), "Leading padding must fail");
+    Expect(!DecodeBase64Strict("A=AA", decoded), "Second-char padding must fail");
+    Expect(!DecodeBase64Strict("====", decoded), "All-padding quartet must fail");
+    Expect(!DecodeBase64Strict("SGVsbG8!", decoded), "Invalid char in valid-length base64 must fail");
+    // Multi-chunk fast-path + slow-path transition test (> 768 output bytes)
+    {
+        std::string largeB64;
+        largeB64.reserve(4096);
+        for (int i = 0; i < 300; ++i) {
+            largeB64 += "SGVsbG8h"; // 6 bytes each
+            if (i == 150) largeB64 += "\r\n \t";
+        }
+        largeB64 += "Zm8="; // +2 bytes
+        Expect(DecodeBase64Strict(largeB64, decoded) && decoded.size() == 300 * 6 + 2 &&
+                   decoded.substr(0, 6) == "Hello!" && decoded.substr(decoded.size() - 2) == "fo",
+               "Multi-chunk strict base64 decode mismatch");
+    }
 
     const auto dets = ParseDetectionResultJson(
         R"({"detections":[{"x1":10.5,"y1":20.0,"x2":100.25,"y2":200.5,"confidence":0.9,"classId":0,"className":"person"}]})");
@@ -3477,6 +3508,166 @@ void TestRestartExitCodeAndWorkerPoolRollback() {
            "WaitForCapacityRelease must wake immediately after ReleaseWorkerSlot");
 }
 
+void TestWebUiStaticAssetHelpers() {
+    using namespace aila::server::detail;
+
+    // Accept-Encoding parsing
+    Expect(AcceptsGzipEncoding("gzip"), "Single gzip token must match");
+    Expect(AcceptsGzipEncoding("deflate, GZIP, br"), "Case-insensitive gzip in list must match");
+    Expect(AcceptsGzipEncoding("br;q=1.0, gzip;q=0.8"), "Non-zero q-value must match");
+    Expect(!AcceptsGzipEncoding(""), "Empty Accept-Encoding must not match");
+    Expect(!AcceptsGzipEncoding("deflate, br"), "Missing gzip must not match");
+    Expect(!AcceptsGzipEncoding("gzip;q=0"), "gzip;q=0 must be rejected");
+    Expect(!AcceptsGzipEncoding("gzip; q=0.000"), "gzip; q=0.000 must be rejected");
+    Expect(!AcceptsGzipEncoding("x-gzip2"), "Partial token name must not match");
+
+    // If-None-Match weak comparison
+    constexpr std::string_view kEtag = "\"0123456789abcdef0123456789abcdef\"";
+    Expect(IfNoneMatchMatches(kEtag, kEtag), "Exact strong ETag must match");
+    Expect(IfNoneMatchMatches("W/\"0123456789abcdef0123456789abcdef\"", kEtag),
+           "Weak ETag must match strong ETag");
+    Expect(IfNoneMatchMatches("\"other\", \"0123456789abcdef0123456789abcdef\", \"third\"", kEtag),
+           "Comma-separated ETag list must match");
+    Expect(IfNoneMatchMatches("*", kEtag), "Wildcard If-None-Match must match");
+    Expect(!IfNoneMatchMatches("\"different\"", kEtag), "Mismatched ETag must not match");
+    Expect(!IfNoneMatchMatches("", kEtag), "Empty If-None-Match must not match");
+    Expect(!IfNoneMatchMatches(kEtag, ""), "Empty server ETag must not match");
+
+    // Compression eligibility & Cache-Control policy
+    Expect(ShouldGzipWebUiAsset("text/html; charset=utf-8"), "HTML must be compressible");
+    Expect(ShouldGzipWebUiAsset("text/css; charset=utf-8"), "CSS must be compressible");
+    Expect(ShouldGzipWebUiAsset("application/javascript; charset=utf-8"), "JS must be compressible");
+    Expect(!ShouldGzipWebUiAsset("font/woff2"), "font/woff2 must skip gzip");
+
+    Expect(WebUiAssetCacheControl("/", "text/html; charset=utf-8") == "no-cache",
+           "Root HTML must use no-cache");
+    Expect(WebUiAssetCacheControl("/app.js", "application/javascript; charset=utf-8") == "no-cache",
+           "Core JS must use no-cache");
+    Expect(WebUiAssetCacheControl("/vendor/katex/katex.min.css", "text/css; charset=utf-8") ==
+               "public, max-age=86400, immutable",
+           "Vendored KaTeX CSS must be immutable");
+    Expect(WebUiAssetCacheControl("/vendor/katex/katex.min.js", "application/javascript; charset=utf-8") ==
+               "public, max-age=86400, immutable",
+           "Vendored KaTeX JS must be immutable");
+    Expect(WebUiAssetCacheControl("/vendor/katex/fonts/KaTeX_Main-Regular.woff2", "font/woff2") ==
+               "public, max-age=86400, immutable",
+           "Vendored KaTeX woff2 font must be immutable");
+}
+
+void TestRequestRunnerImmutableConfigSnapshot() {
+    using namespace aila::server;
+    const auto uniqueSuffix = std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path cfgPath =
+        std::filesystem::temp_directory_path() / ("aila_config_snapshot_test_" + uniqueSuffix + ".json");
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    } cleanup{cfgPath};
+
+    ServerOptions opts;
+    opts.modelDirectory = cfgPath.parent_path() / "fake_model_dir";
+    opts.backend = "qwen35_nf4";
+    opts.kvType = "tq4";
+    opts.contextTokens = 4096;
+    opts.maxNewTokens = 512;
+    opts.defaultTemperature = 0.7f;
+    opts.configFile = cfgPath;
+
+    auto runner = std::make_shared<RequestRunner>(opts, 1024);
+
+    // 1. Sequential and concurrent reads share the exact same immutable ConfigSnapshot pointer.
+    const auto initialSnap = runner->SnapshotConfig();
+    Expect(initialSnap != nullptr, "Initial SnapshotConfig() must be non-null");
+    Expect(initialSnap->options.maxNewTokens == 512 && initialSnap->chat.maxNewTokens == 512,
+           "Initial ConfigSnapshot must reflect constructor options and chat settings");
+    Expect(runner->SnapshotConfig().get() == initialSnap.get(),
+           "Repeated SnapshotConfig() calls without mutations must share the same pointer");
+
+    {
+        std::atomic<bool> start{false};
+        std::atomic<bool> mismatch{false};
+        std::vector<std::thread> readers;
+        readers.reserve(4);
+        for (int t = 0; t < 4; ++t) {
+            readers.emplace_back([&] {
+                while (!start.load(std::memory_order_acquire)) {}
+                for (int i = 0; i < 200; ++i) {
+                    const auto snap = runner->SnapshotConfig();
+                    if (!snap || snap.get() != initialSnap.get()) {
+                        mismatch.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            });
+        }
+        start.store(true, std::memory_order_release);
+        for (auto& th : readers) th.join();
+        Expect(!mismatch.load(std::memory_order_relaxed),
+               "Concurrent SnapshotConfig() reads without mutations must share identical pointer");
+    }
+
+    // 2. UpdateConfig publishes a replacement snapshot while preserving older in-flight snapshots.
+    runner->SetReady(true);
+    const Json::Value updatePayload = runner->UpdateConfig(
+        R"({"immediate":{"max_new_tokens":256,"default_temperature":0.42}})");
+    Expect(updatePayload.isObject(), "UpdateConfig must return a JSON object");
+
+    const auto updatedSnap = runner->SnapshotConfig();
+    Expect(updatedSnap != nullptr && updatedSnap.get() != initialSnap.get(),
+           "UpdateConfig must publish a new ConfigSnapshot pointer");
+    Expect(updatedSnap->options.maxNewTokens == 256 && updatedSnap->chat.maxNewTokens == 256,
+           "Updated ConfigSnapshot must reflect new max_new_tokens");
+    Expect(std::abs(updatedSnap->chat.defaultTemperature - 0.42f) < 1e-5f,
+           "Updated ConfigSnapshot must reflect new default_temperature");
+    Expect(initialSnap->options.maxNewTokens == 512 && initialSnap->chat.maxNewTokens == 512 &&
+           std::abs(initialSnap->chat.defaultTemperature - 0.7f) < 1e-5f,
+           "Previously held ConfigSnapshot must remain immutable after UpdateConfig");
+    Expect(runner->SnapshotConfig().get() == updatedSnap.get(),
+           "Subsequent SnapshotConfig() reads must share the newly published pointer");
+
+    // 3. Concurrent readers + UpdateConfig writers and post-destruction lifetime safety.
+    {
+        std::atomic<bool> writerDone{false};
+        std::atomic<bool> invalidSnap{false};
+        std::vector<std::thread> readers;
+        readers.reserve(3);
+        for (int t = 0; t < 3; ++t) {
+            readers.emplace_back([&] {
+                while (!writerDone.load(std::memory_order_acquire)) {
+                    const auto snap = runner->SnapshotConfig();
+                    if (!snap || snap->options.backend != "qwen35_nf4" ||
+                        snap->options.maxNewTokens != snap->chat.maxNewTokens ||
+                        snap->options.maxNewTokens < 128 || snap->options.maxNewTokens > 512) {
+                        invalidSnap.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            });
+        }
+        for (int i = 0; i < 12; ++i) {
+            const uint32_t nextTokens = 128u + static_cast<uint32_t>((i % 4) * 64);
+            (void)runner->UpdateConfig(
+                std::string(R"({"immediate":{"max_new_tokens":)") + std::to_string(nextTokens) + "}}");
+        }
+        writerDone.store(true, std::memory_order_release);
+        for (auto& th : readers) th.join();
+        Expect(!invalidSnap.load(std::memory_order_relaxed),
+               "Concurrent readers must always observe consistent immutable ConfigSnapshots");
+    }
+
+    const auto inFlightSnap = runner->SnapshotConfig();
+    const uint32_t capturedTokens = inFlightSnap->options.maxNewTokens;
+    runner.reset();
+    Expect(inFlightSnap->options.backend == "qwen35_nf4" &&
+           inFlightSnap->options.maxNewTokens == capturedTokens &&
+           inFlightSnap->chat.maxNewTokens == capturedTokens,
+           "In-flight ConfigSnapshot must remain valid after RequestRunner destruction");
+}
+
 int main() {
     try {
         TestServerLog();
@@ -3512,6 +3703,8 @@ int main() {
         TestBackendCatalogAndApiConfigPayload();
         TestBatch2BServerPerformanceContracts();
         TestRestartExitCodeAndWorkerPoolRollback();
+        TestWebUiStaticAssetHelpers();
+        TestRequestRunnerImmutableConfigSnapshot();
         std::cout << "AilaServerV4Tests passed" << std::endl;
         return 0;
     } catch (const std::exception& e) {

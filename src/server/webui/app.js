@@ -84,6 +84,8 @@
     apiTab: 'curl',
     workspace: 'chat', // 'chat' | 'monitor'
     viewMode: 'single', // 'single' | 'grid'
+    hasRenderedSingle: false,
+    renderedSingleSessionId: null,
     gridCount: 2,
     sendKeyMode: 'enter', // 'enter' | 'ctrl-enter'
     paneSessionIds: [],
@@ -94,16 +96,25 @@
     healthReachable: false,
     modalities: { llm: true, vision: false, asr: false, align: false, tts: false, yolo: false },
     pendingImages: [], // [{ dataUrl, name }]
+    pendingImagesRender: null,
+    imagePreviewReturnFocus: null,
     autoOpenedMediaOnly: false,
     ttsRuntime: new Map(), // msgId -> { url, loading, open, error }
     micRecorder: null,
     micRecording: false,
+    micStarting: false,
     micBusy: false,
     initUi: {
       active: false,
       restarting: false,
       targetUrl: '',
       logTimer: null,
+      logInFlight: false,
+      logAbortController: null,
+      logRequestSeq: 0,
+      logLatestSeq: 0,
+      logEntries: [],
+      logHasRendered: false,
       pollTimer: null,
     },
   };
@@ -1120,7 +1131,11 @@
         let imgsHtml = '';
         if (Array.isArray(msg.images) && msg.images.length) {
           imgsHtml = '<div class="msg-images">' +
-            msg.images.map((src) => '<img class="msg-img-thumb" src="' + esc(src) + '" alt="image" />').join('') +
+            msg.images.map((src) =>
+              '<button class="msg-img-btn" type="button" aria-label="' + esc(t('imagePreviewOpenLabel')) + '">' +
+              '<img class="msg-img-thumb" src="' + esc(src) + '" alt="' + esc(t('imagePreviewAlt')) + '" />' +
+              '</button>'
+            ).join('') +
             '</div>';
         }
         el.innerHTML =
@@ -1301,18 +1316,25 @@
     showToast(t('toastImportedSessions', { count: imported.length }), 'ok');
   }
 
+  function updateSingleSessionHeader() {
+    const session = getActiveSession();
+    const title = session ? (isDefaultTitle(session.title) ? t('newChatSessionTitle') : session.title) : t('newChatSessionTitle');
+    $('session-title').textContent = title;
+  }
+
   function renderSingleMessages(preserveScroll = false) {
     const session = getActiveSession();
     const msgs = session ? session.messages : [];
-    const title = session ? (isDefaultTitle(session.title) ? t('newChatSessionTitle') : session.title) : t('newChatSessionTitle');
     const mediaOnly = isMediaOnlyMode();
-    $('session-title').textContent = title;
+    updateSingleSessionHeader();
     $('empty-state').classList.toggle('hidden', !mediaOnly && msgs.length > 0);
     $('chat-messages').classList.toggle('hidden', mediaOnly);
     const scrollEl = $('chat-scroll');
     const nearBottom = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 120;
     const prevTop = scrollEl.scrollTop;
     renderSessionMessagesInto($('chat-messages'), session);
+    state.hasRenderedSingle = true;
+    state.renderedSingleSessionId = session ? session.id : null;
     if (preserveScroll && !nearBottom) {
       scrollEl.scrollTop = prevTop;
     } else {
@@ -1505,11 +1527,14 @@
     return Boolean(active && msgEl && msgEl.contains(active) && active.classList.contains('thinking-body'));
   }
 
-  function updateAssistantDomForSession(sessionId, isLive) {
+  function updateAssistantDomForSession(sessionId, isLive, targetIdx) {
     const session = getSessionById(sessionId);
     if (!session || !session.messages.length) return;
-    const idx = session.messages.length - 1;
+    const idx = Number.isInteger(targetIdx) ? targetIdx : (session.messages.length - 1);
     const msg = session.messages[idx];
+    if (!msg || msg.role !== 'assistant') return;
+    const isLast = idx === session.messages.length - 1;
+    const live = Boolean(isLive && isLast);
     const sessionStreaming = isSessionStreaming(sessionId);
 
     if (state.viewMode === 'single' && sessionId === state.activeId) {
@@ -1517,8 +1542,8 @@
       if (el) {
         const scrollEl = $('chat-scroll');
         const nearBottom = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 120;
-        syncAssistantElement(el, msg, idx, true, isLive, sessionStreaming);
-        if (isLive && nearBottom && !isThinkingBodyFocused(el)) {
+        syncAssistantElement(el, msg, idx, isLast, live, sessionStreaming);
+        if (live && nearBottom && !isThinkingBodyFocused(el)) {
           scrollEl.scrollTop = scrollEl.scrollHeight;
         }
       }
@@ -1532,8 +1557,8 @@
         const el = msgBox && msgBox.querySelector('.msg[data-idx="' + idx + '"]');
         if (el) {
           const nearBottom = msgBox.scrollHeight - msgBox.scrollTop - msgBox.clientHeight < 80;
-          syncAssistantElement(el, msg, idx, true, isLive, sessionStreaming);
-          if (isLive && nearBottom && !isThinkingBodyFocused(el)) {
+          syncAssistantElement(el, msg, idx, isLast, live, sessionStreaming);
+          if (live && nearBottom && !isThinkingBodyFocused(el)) {
             msgBox.scrollTop = msgBox.scrollHeight;
           }
         }
@@ -1624,16 +1649,32 @@
   }
 
   function setWorkspace(ws) {
+    const prev = state.workspace;
     const next = ws === 'monitor' ? 'monitor' : 'chat';
+    if (next !== 'chat') {
+      cancelChatMicRecording();
+    }
     state.workspace = next;
     renderViewToggle();
     if (next === 'chat') {
-      if (state.viewMode === 'grid') renderConcurrentGrid();
-      else renderSingleMessages(true);
+      if (state.viewMode === 'grid') {
+        const grid = $('concurrent-grid');
+        if (!grid || !grid.querySelector('.concurrent-pane')) {
+          renderConcurrentGrid();
+        }
+      } else if (!state.hasRenderedSingle || state.renderedSingleSessionId !== state.activeId) {
+        renderSingleMessages(true);
+      }
     }
     updateBackdrop();
     if (window.AilaMonitor && typeof window.AilaMonitor.setActive === 'function') {
       window.AilaMonitor.setActive(next === 'monitor');
+    }
+    if (next === 'monitor') {
+      scheduleHealthPoll();
+    } else if (prev === 'monitor') {
+      if (shouldPollHealth()) refreshHealth();
+      else scheduleHealthPoll();
     }
     updateHealthPillDisplay();
   }
@@ -1930,7 +1971,7 @@
       window.AilaMonitor.onStreamingChange();
     }
     setTimeout(() => {
-      if (!document.hidden) refreshHealth();
+      if (shouldPollHealth()) refreshHealth();
     }, 150);
 
     streamCtx.liveTimer = setInterval(() => {
@@ -2093,7 +2134,7 @@
       renderSessions();
       renderComposerState();
       updateModelUi();
-      if (!document.hidden) {
+      if (shouldPollHealth()) {
         refreshHealth();
       } else {
         scheduleHealthPoll();
@@ -2346,13 +2387,17 @@
       reader.onerror = () => reject(new Error(t('vlBadImageErr')));
       reader.onload = () => {
         const rawUrl = String(reader.result || '');
+        if (!/^data:image\//i.test(rawUrl)) {
+          reject(new Error(t('vlBadImageErr')));
+          return;
+        }
         const img = new Image();
-        img.onerror = () => resolve(rawUrl);
+        img.onerror = () => reject(new Error(t('vlBadImageErr')));
         img.onload = () => {
           const maxSide = 1024;
           let w = img.naturalWidth || img.width;
           let h = img.naturalHeight || img.height;
-          if (!w || !h) { resolve(rawUrl); return; }
+          if (!w || !h) { reject(new Error(t('vlBadImageErr'))); return; }
           if (w <= maxSide && h <= maxSide && file.size <= 512 * 1024) {
             resolve(rawUrl);
             return;
@@ -2387,9 +2432,30 @@
       state.pendingImages.length &&
       ((state.modalities && state.modalities.vision) || state.editIndex !== null)
     );
+    const prev = state.pendingImagesRender;
+    if (prev && prev.strip === strip && prev.show === show) {
+      if (!show) return;
+      if (prev.items.length === state.pendingImages.length) {
+        let same = true;
+        for (let i = 0; i < prev.items.length; i++) {
+          const cur = state.pendingImages[i];
+          const prevItem = prev.items[i];
+          if (
+            !cur ||
+            prevItem.dataUrl !== cur.dataUrl ||
+            prevItem.name !== (cur.name || 'image')
+          ) {
+            same = false;
+            break;
+          }
+        }
+        if (same) return;
+      }
+    }
     strip.classList.toggle('hidden', !show);
     if (!show) {
       strip.innerHTML = '';
+      state.pendingImagesRender = { strip, show: false, items: [] };
       return;
     }
     strip.innerHTML = state.pendingImages.map((item, idx) =>
@@ -2398,6 +2464,14 @@
       '<button class="composer-img-remove" type="button" data-img-idx="' + idx + '" aria-label="Remove">&times;</button>' +
       '</div>'
     ).join('');
+    state.pendingImagesRender = {
+      strip,
+      show: true,
+      items: state.pendingImages.map((item) => ({
+        dataUrl: item.dataUrl,
+        name: item.name || 'image',
+      })),
+    };
   }
 
   async function addPendingImageFiles(files) {
@@ -2440,13 +2514,35 @@
     renderPendingImages();
   }
 
+  function cancelChatMicRecording() {
+    if (state.micBusy && !state.micRecording && !state.micStarting) return;
+    const hasActiveRecorder = Boolean(
+      state.micRecorder &&
+      typeof state.micRecorder.isRecording === 'function' &&
+      state.micRecorder.isRecording()
+    );
+    if (!state.micRecording && !state.micStarting && !hasActiveRecorder) return;
+    const recorder = state.micRecorder;
+    state.micRecorder = null;
+    state.micRecording = false;
+    state.micStarting = false;
+    if (recorder && typeof recorder.cancel === 'function') {
+      recorder.cancel();
+    }
+    updateComposerMicUi();
+  }
+
   function updateComposerMicUi() {
-    const btn = $('mic-btn');
-    if (!btn) return;
     const mediaOnly = isMediaOnlyMode();
     const show = Boolean(state.modalities && state.modalities.asr);
+    if ((!show || mediaOnly) && (state.micRecording || state.micStarting)) {
+      cancelChatMicRecording();
+      return;
+    }
+    const btn = $('mic-btn');
+    if (!btn) return;
     btn.classList.toggle('hidden', !show);
-    btn.disabled = Boolean(state.micBusy) || mediaOnly;
+    btn.disabled = Boolean(state.micBusy || state.micStarting) || mediaOnly;
     btn.classList.toggle('is-recording', Boolean(state.micRecording));
     btn.title = t(state.micRecording ? 'micStopTitle' : 'micBtnTitle');
     const lbl = $('mic-btn-label');
@@ -2722,39 +2818,136 @@
     $('init-modality-pills').innerHTML = pillsHtml;
   }
 
+  function clearInitLogPollTimer() {
+    if (state.initUi.logTimer) {
+      clearTimeout(state.initUi.logTimer);
+      state.initUi.logTimer = null;
+    }
+  }
+
+  function abortInitLogPoll() {
+    if (state.initUi.logAbortController) {
+      try {
+        state.initUi.logAbortController.abort();
+      } catch { /* ignore abort errors */ }
+      state.initUi.logAbortController = null;
+    }
+    state.initUi.logInFlight = false;
+  }
+
+  function resetInitLogState() {
+    state.initUi.logLatestSeq = 0;
+    state.initUi.logEntries = [];
+    state.initUi.logHasRendered = false;
+  }
+
+  function shouldPollInitLogs() {
+    return Boolean(state.initUi.active && !state.initUi.restarting && !document.hidden);
+  }
+
+  function scheduleInitLogPoll() {
+    clearInitLogPollTimer();
+    if (!shouldPollInitLogs() || state.initUi.logInFlight) return;
+    state.initUi.logTimer = setTimeout(() => {
+      state.initUi.logTimer = null;
+      if (!shouldPollInitLogs()) return;
+      pollInitLogs();
+    }, 800);
+  }
+
   async function pollInitLogs() {
     const box = $('init-logs-box');
-    if (!box || !state.initUi.active || state.initUi.restarting || document.hidden) return;
+    if (!box || !shouldPollInitLogs() || state.initUi.logInFlight) return;
+    state.initUi.logInFlight = true;
+    clearInitLogPollTimer();
+    const requestToken = (state.initUi.logRequestSeq || 0) + 1;
+    state.initUi.logRequestSeq = requestToken;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    state.initUi.logAbortController = controller;
     try {
-      const resp = await apiFetch('/api/logs?limit=25', { skipAuthPrompt: true });
+      const since = Number(state.initUi.logLatestSeq) || 0;
+      const fetchInit = { skipAuthPrompt: true };
+      if (controller) fetchInit.signal = controller.signal;
+      const resp = await apiFetch('/api/logs?since=' + encodeURIComponent(String(since)) + '&limit=25', fetchInit);
+      if (state.initUi.logRequestSeq !== requestToken || !shouldPollInitLogs()) return;
       if (!resp.ok) return;
       const data = await resp.json();
-      const entries = Array.isArray(data.entries) ? data.entries : [];
-      if (window.AilaExtras && typeof window.AilaExtras.renderLogLinesHtml === 'function') {
-        box.innerHTML = entries.length
-          ? window.AilaExtras.renderLogLinesHtml(entries)
+      if (state.initUi.logRequestSeq !== requestToken || !shouldPollInitLogs()) return;
+      if (!Array.isArray(state.initUi.logEntries)) state.initUi.logEntries = [];
+      let seqReset = false;
+      if (typeof data.latest_seq === 'number') {
+        if (data.latest_seq < since) {
+          state.initUi.logEntries = [];
+          seqReset = true;
+        }
+        state.initUi.logLatestSeq = data.latest_seq;
+      }
+      const newEntries = Array.isArray(data.entries) ? data.entries : [];
+      if (newEntries.length > 0) {
+        for (const entry of newEntries) {
+          state.initUi.logEntries.push(entry);
+        }
+        if (state.initUi.logEntries.length > 25) {
+          state.initUi.logEntries.splice(0, state.initUi.logEntries.length - 25);
+        }
+      }
+      if (
+        (!state.initUi.logHasRendered || seqReset || newEntries.length > 0) &&
+        window.AilaExtras &&
+        typeof window.AilaExtras.renderLogLinesHtml === 'function'
+      ) {
+        box.innerHTML = state.initUi.logEntries.length
+          ? window.AilaExtras.renderLogLinesHtml(state.initUi.logEntries)
           : '<div class="muted" style="padding:8px;">' + esc(t('logsEmpty')) + '</div>';
         box.scrollTop = box.scrollHeight;
+        state.initUi.logHasRendered = true;
       }
-    } catch { /* ignore transient poll errors */ }
+    } catch { /* ignore transient or aborted poll errors */ }
+    finally {
+      if (state.initUi.logRequestSeq === requestToken) {
+        state.initUi.logAbortController = null;
+        state.initUi.logInFlight = false;
+        scheduleInitLogPoll();
+      }
+    }
+  }
+
+  function handleInitLogVisibilityChange() {
+    if (document.hidden) {
+      clearInitLogPollTimer();
+      abortInitLogPoll();
+    } else if (state.initUi.active && !state.initUi.restarting) {
+      pollInitLogs();
+    }
   }
 
   function showInitOverlay(show, opts = {}) {
     const overlay = $('init-overlay');
     if (!overlay) return;
-    state.initUi.active = Boolean(show);
-    state.initUi.restarting = Boolean(opts.restarting);
+    const wasActive = Boolean(state.initUi.active);
+    const wasRestarting = Boolean(state.initUi.restarting);
+    const nextActive = Boolean(show);
+    const nextRestarting = Boolean(opts.restarting);
+    state.initUi.active = nextActive;
+    state.initUi.restarting = nextRestarting;
     if (opts.targetUrl !== undefined) state.initUi.targetUrl = opts.targetUrl;
-    overlay.classList.toggle('hidden', !show);
-    if (state.initUi.logTimer) {
-      clearInterval(state.initUi.logTimer);
-      state.initUi.logTimer = null;
+    overlay.classList.toggle('hidden', !nextActive);
+    clearInitLogPollTimer();
+    if (!nextActive || nextRestarting) {
+      abortInitLogPoll();
+      resetInitLogState();
     }
-    if (show) {
+    if (nextActive) {
       renderInitOverlay(state.lastHealth);
-      if (!state.initUi.restarting) {
-        pollInitLogs();
-        state.initUi.logTimer = setInterval(pollInitLogs, 800);
+      if (!nextRestarting) {
+        const isFreshSession = !wasActive || wasRestarting;
+        if (isFreshSession) {
+          abortInitLogPoll();
+          resetInitLogState();
+        }
+        if (!document.hidden) {
+          pollInitLogs();
+        }
       }
     }
   }
@@ -2866,6 +3059,18 @@
   function shouldPollHealth() {
     if (state.initUi.restarting) return false;
     if (document.hidden) return false;
+    if (state.workspace === 'monitor') {
+      const modalEl = $('health-modal');
+      const modalOpen = Boolean(modalEl && !modalEl.classList.contains('hidden'));
+      const telemetryFallback = Boolean(
+        window.AilaMonitor &&
+        typeof window.AilaMonitor.isFallback === 'function' &&
+        window.AilaMonitor.isFallback()
+      );
+      if (!modalOpen && !state.initUi.active && !telemetryFallback) {
+        return false;
+      }
+    }
     return true;
   }
 
@@ -2923,6 +3128,7 @@
       }
     } catch {
       state.healthReachable = false;
+      state.lastHealth = null;
       state.server.status = 'offline';
       updateModelUi();
       if (!$('health-modal').classList.contains('hidden')) renderHealthModal(null);
@@ -3670,6 +3876,68 @@
     bodyEl.innerHTML = html;
   }
 
+  function openImagePreviewModal(open, opts = {}) {
+    const modal = $('image-preview-modal');
+    const img = $('image-preview-img');
+    if (!modal || !img) return false;
+    if (!open) {
+      modal.classList.add('hidden');
+      if (typeof img.removeAttribute === 'function') img.removeAttribute('src');
+      else img.src = '';
+      img.alt = '';
+      const returnFocus = state.imagePreviewReturnFocus;
+      state.imagePreviewReturnFocus = null;
+      if (
+        returnFocus &&
+        returnFocus.isConnected !== false &&
+        typeof returnFocus.focus === 'function'
+      ) {
+        returnFocus.focus();
+      }
+      return true;
+    }
+    const src = String(opts.src || '').trim();
+    if (!/^data:image\//i.test(src)) return false;
+    const fallbackFocus =
+      document.activeElement && document.activeElement !== document.body
+        ? document.activeElement
+        : null;
+    state.imagePreviewReturnFocus = opts.triggerEl || fallbackFocus;
+    img.src = src;
+    img.alt = String(opts.alt || '').trim() || t('imagePreviewAlt');
+    modal.classList.remove('hidden');
+    const closeBtn = $('image-preview-close-btn');
+    if (closeBtn && typeof closeBtn.focus === 'function') {
+      closeBtn.focus();
+    }
+    return true;
+  }
+
+  function openImagePreviewFromTarget(target) {
+    const btn = target && typeof target.closest === 'function' ? target.closest('.msg-img-btn') : null;
+    const thumb =
+      (target && typeof target.closest === 'function' ? target.closest('.msg-img-thumb') : null) ||
+      (btn && typeof btn.querySelector === 'function' ? btn.querySelector('.msg-img-thumb') : null);
+    if (!thumb) return false;
+    const src = String(
+      (typeof thumb.getAttribute === 'function' ? thumb.getAttribute('src') : '') ||
+      thumb.src ||
+      ''
+    ).trim();
+    if (/^data:image\//i.test(src)) {
+      const alt = (typeof thumb.getAttribute === 'function' ? thumb.getAttribute('alt') : '') || '';
+      openImagePreviewModal(true, { src, alt, triggerEl: btn || thumb });
+    }
+    return true;
+  }
+
+  function canAcceptSingleChatImagePaste() {
+    if (!state.modalities || !state.modalities.vision || isMediaOnlyMode()) return false;
+    if (state.workspace !== 'chat' || state.viewMode !== 'single') return false;
+    if (document.querySelector('.modal:not(.hidden)')) return false;
+    return true;
+  }
+
   function openApiModal(open) {
     const modal = $('api-modal');
     modal.classList.toggle('hidden', !open);
@@ -3680,7 +3948,7 @@
 
   async function toggleChatMic() {
     if (!window.AilaExtras || typeof window.AilaExtras.createAudioRecorder !== 'function') return;
-    if (state.micBusy) return;
+    if (state.micBusy || state.micStarting) return;
     if (state.micRecorder && state.micRecorder.isRecording()) {
       state.micRecording = false;
       state.micBusy = true;
@@ -3723,23 +3991,36 @@
       return;
     }
 
-    state.micRecorder = window.AilaExtras.createAudioRecorder({
+    const recorder = window.AilaExtras.createAudioRecorder({
       onTick(_ms, clockStr) {
         const lbl = $('mic-btn-label');
-        if (lbl && state.micRecording) {
+        if (lbl && state.micRecording && state.micRecorder === recorder) {
           lbl.textContent = clockStr;
           lbl.classList.remove('hidden');
         }
       },
     });
+    state.micRecorder = recorder;
+    state.micStarting = true;
+    updateComposerMicUi();
     try {
-      await state.micRecorder.start();
+      const started = await recorder.start();
+      if (state.micRecorder !== recorder || !started || !recorder.isRecording()) {
+        if (recorder.isRecording()) recorder.cancel();
+        return;
+      }
       state.micRecording = true;
-      updateComposerMicUi();
     } catch (err) {
-      state.micRecording = false;
+      if (state.micRecorder === recorder) {
+        state.micRecorder = null;
+        state.micRecording = false;
+        window.alert(t('micPermissionErr', { err: err.message || String(err) }));
+      }
+    } finally {
+      if (state.micRecorder === recorder || state.micStarting) {
+        state.micStarting = false;
+      }
       updateComposerMicUi();
-      window.alert(t('micPermissionErr', { err: err.message || String(err) }));
     }
   }
 
@@ -3752,20 +4033,29 @@
       existing.open = !existing.open;
       existing.error = '';
       if (!existing.open) {
-        const container = state.viewMode === 'single' ? $('chat-messages') : $('concurrent-grid');
-        const audio = container && container.querySelector('.msg[data-idx="' + idx + '"] .msg-tts-bar audio');
-        if (audio) audio.pause();
+        if (state.viewMode === 'single') {
+          if (session.id === state.activeId) {
+            const container = $('chat-messages');
+            const audio = container && container.querySelector('.msg[data-idx="' + idx + '"] .msg-tts-bar audio');
+            if (audio) audio.pause();
+          }
+        } else {
+          const grid = $('concurrent-grid');
+          const panes = grid ? grid.querySelectorAll('.concurrent-pane') : [];
+          for (const pane of panes) {
+            if (pane.dataset.sessionId !== session.id) continue;
+            const audio = pane.querySelector('.msg[data-idx="' + idx + '"] .msg-tts-bar audio');
+            if (audio) audio.pause();
+          }
+        }
       }
-      updateAssistantDomForSession(session.id, false);
-      if (state.viewMode === 'single') renderSingleMessages(true);
-      else renderConcurrentPaneBySession(session.id, { preserveScroll: true });
+      updateAssistantDomForSession(session.id, false, idx);
       return;
     }
     const text = cleanTextForTts(msg.content || '');
     if (!text) return;
     state.ttsRuntime.set(msg.id, { url: '', loading: true, open: true, error: '' });
-    if (state.viewMode === 'single') renderSingleMessages(true);
-    else renderConcurrentPaneBySession(session.id, { preserveScroll: true });
+    updateAssistantDomForSession(session.id, false, idx);
     try {
       const resp = await apiFetch('/v1/audio/speech', {
         method: 'POST',
@@ -3795,8 +4085,7 @@
         error: errText,
       });
     }
-    if (state.viewMode === 'single') renderSingleMessages(true);
-    else renderConcurrentPaneBySession(session.id, { preserveScroll: true });
+    updateAssistantDomForSession(session.id, false, idx);
   }
 
   async function handleMessageClick(e, session) {
@@ -4091,7 +4380,10 @@
 
     $('view-mode-btn').addEventListener('click', () => {
       state.viewMode = state.viewMode === 'single' ? 'grid' : 'single';
-      if (state.viewMode === 'grid') ensurePaneSessions();
+      if (state.viewMode === 'grid') {
+        cancelChatMicRecording();
+        ensurePaneSessions();
+      }
       saveUiState();
       renderAll();
     });
@@ -4150,6 +4442,7 @@
     });
 
     $('concurrent-grid').addEventListener('click', async (e) => {
+      if (openImagePreviewFromTarget(e.target)) return;
       const pane = e.target.closest('.concurrent-pane');
       if (!pane) return;
       const paneIdx = Number(pane.dataset.paneIdx);
@@ -4302,10 +4595,17 @@
         }
         refreshPaneSelectOptions();
         updateModelUi();
-      } else {
+      } else if (wasActive) {
         saveSessions();
         saveUiState();
         renderAll();
+      } else {
+        saveSessions();
+        saveUiState();
+        renderSessions();
+        updateSingleSessionHeader();
+        renderComposerState();
+        updateModelUi();
       }
       restoreFocusAfterDelete(source, deletedIndex);
       showToast(t('toastDeletedSession', { title }), 'info');
@@ -4366,7 +4666,8 @@
             renderSessions();
             refreshPaneSelectOptions();
           } else {
-            renderAll();
+            renderSessions();
+            updateSingleSessionHeader();
           }
           showToast(t('toastSessionRenamed'), 'ok');
         }
@@ -4384,16 +4685,20 @@
     });
 
     $('chat-messages').addEventListener('click', async (e) => {
-      const thumb = e.target.closest('.msg-img-thumb');
-      if (thumb && thumb.src) {
-        window.open(thumb.src, '_blank', 'noopener');
-        return;
-      }
+      if (openImagePreviewFromTarget(e.target)) return;
       const session = getActiveSession();
       if (await handleMessageClick(e, session)) return;
       const editBtn = e.target.closest('.edit-msg-btn');
       if (editBtn) { setEditMode(Number(editBtn.dataset.idx)); }
     });
+    if ($('image-preview-close-btn')) {
+      $('image-preview-close-btn').addEventListener('click', () => openImagePreviewModal(false));
+    }
+    if ($('image-preview-modal')) {
+      $('image-preview-modal').addEventListener('click', (e) => {
+        if (e.target === $('image-preview-modal')) openImagePreviewModal(false);
+      });
+    }
 
     if ($('attach-img-btn') && $('chat-img-file')) {
       $('attach-img-btn').addEventListener('click', () => $('chat-img-file').click());
@@ -4439,9 +4744,7 @@
       });
     }
     document.addEventListener('paste', async (e) => {
-      if (!state.modalities || !state.modalities.vision || isMediaOnlyMode()) return;
-      const mediaModal = $('media-modal');
-      if (mediaModal && !mediaModal.classList.contains('hidden')) return;
+      if (!canAcceptSingleChatImagePaste()) return;
       const items = e.clipboardData && e.clipboardData.items;
       if (!items) return;
       const files = [];
@@ -4664,6 +4967,7 @@
       }
       const openModals = [
         { id: 'auth-modal', close: () => openAuthModal(false, { dismissed: true }) },
+        { id: 'image-preview-modal', close: () => openImagePreviewModal(false) },
         { id: 'media-modal', close: () => window.AilaExtras && window.AilaExtras.openMediaModal(false) },
         { id: 'logs-modal', close: () => window.AilaExtras && window.AilaExtras.openLogsModal(false) },
         { id: 'api-modal', close: () => openApiModal(false) },
@@ -4699,12 +5003,13 @@
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
         clearHealthPollTimer();
-      } else {
+      } else if (shouldPollHealth()) {
         refreshHealth();
       }
+      handleInitLogVisibilityChange();
     });
     window.addEventListener('focus', () => {
-      if (!document.hidden) refreshHealth();
+      if (shouldPollHealth()) refreshHealth();
     });
   }
 
@@ -4777,13 +5082,21 @@
           }
           updateHealthPillDisplay();
         },
+        onFallbackChange(isFallback) {
+          if (isFallback && shouldPollHealth()) {
+            refreshHealth();
+          } else {
+            scheduleHealthPoll();
+          }
+        },
         openLogsModal(open) {
           if (window.AilaExtras && typeof window.AilaExtras.openLogsModal === 'function') {
             window.AilaExtras.openLogsModal(open);
           }
         },
         openHealthModal,
-        getLastHealth: () => state.lastHealth,
+        showToast,
+        getLastHealth: () => (state.healthReachable && state.server.status !== 'auth_required' ? state.lastHealth : null),
         isStreaming: anyStreaming,
       });
     }

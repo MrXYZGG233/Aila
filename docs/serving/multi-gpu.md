@@ -18,7 +18,7 @@ Measured on dual **Intel Arc A770 16 GB** (Windows 11 LTSC, 64 GB RAM, driver `3
 
 ## CLI Flags & Environment Variables
 
-Precedence follows `CLI > Config > Env`. The three modes are mutually exclusive and are not supported with `diffusion_gemma_nf4` (PD mode also rejects `muse_glimmer_mlx4` and `mistral_large5_mxfp4`). See [Environment_Variables.md](../internals/Environment_Variables.md) for the full registry.
+Precedence follows `CLI > Config > Env`. The three modes are mutually exclusive and are not supported with `diffusion_gemma_nf4` (PD mode also rejects `muse_glimmer_mlx4`, `mistral_large5_mxfp4`, `dory2_bf16` and `dory2_mlx`). See [Environment_Variables.md](../internals/Environment_Variables.md) for the full registry.
 
 ### Pipeline Parallelism (`PP`, currently `qwen4exp_nf4` only)
 
@@ -59,8 +59,8 @@ Precedence follows `CLI > Config > Env`. The three modes are mutually exclusive 
 |---|---|---|
 | `AILA_Q4E_PLE_SHM` | `1` | Windows only: share the read-only `11.92 GiB` `--ple-host-ram` N-gram arena across DP/PD workers via `Local\AilaPleArena_<hash>` (`0` forces private `VirtualAlloc` per worker) |
 | `AILA_Q4E_PLE_SHM_KEY` | empty | Optional custom key mixed into the SHM fingerprint to isolate independent server instances |
-| `AILA_Q4E_CPU_CORE_BASE` | auto (`0` single-worker) | Starting physical core index for a worker's CPU cold-expert pool. Automatically partitioned into disjoint slices per worker in DP/PD mode when host physical cores `>= numWorkers * 4` |
-| `AILA_Q4E_CPU_CORE_COUNT` | auto (all cores) | Number of contiguous physical cores assigned to a worker (e.g., `[0,8)` and `[8,16)` on a 16-core dual-A770 host; prevents cross-worker `HIGHEST`-priority thread contention) |
+| `AILA_CPU_CORE_BASE` | auto (`0` single-worker) | Starting physical core index for a worker's CPU cold-expert pool. Automatically partitioned into disjoint slices per worker in DP/PD mode when host physical cores `>= numWorkers * 4` |
+| `AILA_CPU_CORE_COUNT` | auto (all cores) | Number of contiguous physical cores assigned to a worker (e.g., `[0,8)` and `[8,16)` on a 16-core dual-A770 host; prevents cross-worker `HIGHEST`-priority thread contention) |
 
 ---
 

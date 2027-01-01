@@ -67,7 +67,7 @@ These models can be run standalone via CLI/`AilaServer` (`--model` or modality f
 | **Qwen3-ASR-0.6B / 1.7B** | [0.6B NF4](https://huggingface.co/Blackwood416/Qwen3-ASR-0.6B-BNB-NF4) / [1.7B NF4](https://huggingface.co/Blackwood416/Qwen3-ASR-1.7B-BNB-NF4) | `qwen3_asr` | Dense + Audio Encoder | BNB NF4, BF16 | Offline & streaming ASR (`/v1/audio/transcriptions`) | [inference-server.md](../serving/inference-server.md) |
 | **Qwen3-ForcedAligner-0.6B** | [0.6B NF4](https://huggingface.co/Blackwood416/Qwen3-ForcedAligner-0.6B-BNB-NF4) | `qwen3_forced_aligner` | Dense + Audio Encoder | BNB NF4, BF16 | Word-level forced audio/text alignment | [inference-server.md](../serving/inference-server.md) |
 | **Qwen3-TTS-12Hz-0.6B / 1.7B** | [0.6B-Base](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base) / [1.7B-Base](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) | `qwen3_tts` | Talker + Mimi Vocoder | BF16 | Base (ICL / x-vector zero-shot cloning), CustomVoice, VoiceDesign; 24 kHz streaming PCM | [inference-server.md](../serving/inference-server.md) |
-| **VoxCPM2** | [OpenBMB/VoxCPM2](https://huggingface.co/OpenBMB/VoxCPM2) | `voxcpm2` | TSLM + RALM + LocDiT + AudioVAE V2 | BF16 (LM/DiT), FP32 (VAE) | 48 kHz streaming TTS; **requires derived AudioVAE weights** (`convert_vae_weights.py`) | [VoxCPM2_A770.md](../models/VoxCPM2_A770.md) |
+| **VoxCPM2** | [OpenBMB/VoxCPM2](https://huggingface.co/OpenBMB/VoxCPM2) | `voxcpm2` | TSLM + RALM + LocDiT + AudioVAE V2 | BF16 (LM/DiT), FP32 (VAE) | 48 kHz streaming TTS; **requires derived AudioVAE weights** ([`tools/export/convert_voxcpm2_vae.py`](../../tools/export/convert_voxcpm2_vae.py)) | [VoxCPM2_A770.md](../models/VoxCPM2_A770.md) |
 | **YOLO26 (`n/s/m/l/x`)** | [Ultralytics YOLO26](https://docs.ultralytics.com/models/yolo26/) | `yolo26` | End-to-End NMS-Free Detector (`640×640`) | FP16 | Real-time object detection (`/v1/vision/detections`); **requires Aila weight conversion** | [YOLO26.md](../models/YOLO26.md) |
 
 ---
@@ -79,7 +79,7 @@ These models can be run standalone via CLI/`AilaServer` (`--model` or modality f
 | **`qwen3`** | BNB NF4, MLX affine (2/3/4/5/6/8-bit), BF16 | `qwen3_nf4`, `qwen3_bf16` | ✅ | ❌ / ❌ | ❌ | ✅ (`--decode-batch-size 1..4`) | `DP` |
 | **`qwen35`** | BNB NF4, MLX affine (2/3/4/5/6/8-bit), BF16 | `qwen35_nf4`, `qwen35_bf16` | ✅ | ✅ (4B, `B=16`) / ❌ | ✅ | ✅ (`--decode-batch-size 1..4`) | `DP` |
 | **`qwen4exp`** | BNB NF4, MLX affine (4-bit) | `qwen4exp_nf4` | ✅ | ✅ (`B=8`) / ✅ (MTP) | ✅ | ✅ (`--decode-batch-size 1..4`) | `PP`, `DP`, `PD` |
-| **`muse_glimmer`** | MLX affine (4-bit, `gs=64`) | `muse_glimmer_mlx4` | ✅ | ✅ (`B=16`) / ❌ | ❌ | ❌ | `DP` (`PP` is `qwen4exp_nf4` only; `PD` unsupported) |
+| **`muse_glimmer`** | MLX affine (4-bit, `gs=64`) | `muse_glimmer_mlx4` | ✅ | ✅ (`B=16`) / ❌ | ❌ | ✅ (`--decode-batch-size 1..4`) | `DP` (`PP` is `qwen4exp_nf4` only; `PD` unsupported) |
 | **`mistral_large5`** | MLX `mxfp4` (4-bit, `gs=32`) | `mistral_large5_mxfp4` | ✅ | ❌ / ❌ | ❌ | ❌ | `DP` (`PP` is `qwen4exp_nf4` only; `PD` unsupported) |
 | **`diffusion_gemma`** | BNB NF4 | `diffusion_gemma_nf4` | ❌ | ❌ / ❌ (block diffusion) | ✅ | ❌ | Single-GPU only |
 | **Audio / Detection** | BNB NF4 / BF16 / FP32 (`voxcpm2` VAE) / FP16 (`yolo26`) | `qwen3_asr`, `qwen3_forced_aligner`, `qwen3_tts`, `voxcpm2`, `yolo26` | — | — | Detection (`yolo26`) | — | Dedicated worker selector (`ONEAPI_DEVICE_SELECTOR`) |

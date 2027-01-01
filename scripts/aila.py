@@ -212,20 +212,28 @@ CMAKE_SCRIPT_TESTS: tuple[str, ...] = (
 
 WEBUI_TEST_SUITES: tuple[str, ...] = (
     "tests/server/webui_streaming_scanners_test.js",
+    "tests/server/webui_markdown_test.js",
+    "tests/server/webui_markdown_cache_test.js",
+    "tests/server/webui_targeted_updates_test.js",
     "tests/server/webui_i18n_test.js",
     "tests/server/webui_health_pill_test.js",
     "tests/server/webui_drawer_reflow_test.js",
     "tests/server/webui_pollers_test.js",
+    "tests/server/webui_monitor_render_test.js",
     "tests/server/webui_edit_storage_test.js",
     "tests/server/webui_clipboard_test.js",
     "tests/server/webui_media_config_sync_test.js",
     "tests/server/webui_env_tier_test.js",
     "tests/server/webui_env_panel_test.js",
+    "tests/server/webui_vision_image_test.js",
+    "tests/server/webui_mic_lifecycle_test.js",
 )
 
 WEBUI_BROWSER_TEST_SUITES: tuple[str, ...] = (
     "tests/server/webui_delete_a11y_test.py",
     "tests/server/webui_env_tier_a11y_test.py",
+    "tests/server/webui_katex_lazy_test.py",
+    "tests/server/webui_vision_image_browser_test.py",
 )
 
 SOCKET_FAKE_SUITES: tuple[tuple[str, str, tuple[str, ...]], ...] = (

@@ -298,6 +298,9 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
         {"AILA_Q4E_MTP_WIDTH", "Qwen3.8-Flash-Next", "int", "2",
          "Maximum MTP speculative window width (2..4).", "",
          ConfigTier::Standard, ""},
+        {"AILA_Q4E_MTP_PROMPT_LOOKUP", "Qwen3.8-Flash-Next", "bool", "0",
+         "Extend MTP windows up to 4 tokens with text copied from an earlier occurrence in the same session.", "",
+         ConfigTier::Experimental, ""},
         {"AILA_Q4E_MTP_MAX_CONTEXT", "Qwen3.8-Flash-Next", "int", "262144",
          "Max context length tracked by MTP before T1 fallback.", "",
          ConfigTier::Standard, ""},
@@ -326,7 +329,7 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
          "Enable single-queue native Level Zero decode replay on Qwen4Exp (dense and sparse QSA, BF16/INT8 and direct/streamed KV, rows=1..4).", "",
          ConfigTier::Test, ""},
         {"AILA_Q4E_VISION_TEXT_REPLAY", "Qwen3.8-Flash-Next", "bool", "0",
-         "Experimental Qwen4Exp L0 and MTP text decode after images. Requires Aurex RoPE delta support.", "",
+         "Experimental Qwen4Exp L0, MTP and DFlash 2 text decode after images. Requires Aurex RoPE delta support.", "",
          ConfigTier::Experimental, ""},
 
         // 6b. MuseGlimmer-1.5 & MistralLarge5 (NemoChonk)
@@ -378,6 +381,26 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
         {"AILA_MISTRAL_REASONING_EFFORT", "MuseGlimmer / MistralLarge5", "string", "low",
          "Default Tekken v15 reasoning_effort for MistralLarge5/NemoChonk (low / high / max / none).", "",
          ConfigTier::Standard, ""},
+
+        // 6c. Dory 2.0 4B
+        {"AILA_DORY2_LOOPS", "Dory2 4B", "int", "auto",
+         "Recurrent loop count override for Dory2 4B (auto/0 uses config n_recurrent_loops; 1..loop_conditioning_max_loops overrides).", "",
+         ConfigTier::Experimental, ""},
+        {"AILA_DORY2_KV_CACHE", "Dory2 4B", "string", "auto",
+         "Recurrent attention KV cache mode for Dory2 4B: auto uses config recurrent_kv_cache_mode; per_loop or last_loop overrides.", "",
+         ConfigTier::Experimental, ""},
+        {"AILA_DORY2_PREFILL_CHUNK", "Dory2 4B", "int", "128",
+         "Prefill chunk size in tokens for Dory2 4B.", "",
+         ConfigTier::Experimental, ""},
+        {"AILA_DORY2_L0_GRAPH", "Dory2 4B", "bool", "1",
+         "Enable (1) or disable (0) the native Level Zero decode graph for Dory2 4B MLX affine.", "",
+         ConfigTier::Experimental, ""},
+        {"AILA_DORY2_DISABLE_FUSE", "Dory2 4B", "bool", "0",
+         "Disable horizontal projection fusion in Dory2 4B for A/B debugging.", "",
+         ConfigTier::Test, ""},
+        {"AILA_DORY2_CHECK_FUSE", "Dory2 4B", "bool", "0",
+         "Enable numerical cross-check between fused and unfused Dory2 4B projections.", "",
+         ConfigTier::Test, ""},
 
         // 7. ASR / TTS / YOLO / DiffusionGemma
         {"AILA_BF16_GEMV", "ASR / TTS / YOLO / DiffusionGemma", "int", "1",

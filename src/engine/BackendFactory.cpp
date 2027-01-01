@@ -3,6 +3,7 @@
 #include "models/speculative/DFlash2Runtime.hpp"
 #include "models/diffusion_gemma/DiffusionGemmaBnb4Backend.hpp"
 #include "models/mistral_large5/MistralLarge5Backend.hpp"
+#include "models/dory2/Dory2Backend.hpp"
 #include "models/muse_glimmer/MuseGlimmerBackend.hpp"
 #include "models/qwen35/Qwen35HybridBackend.hpp"
 #include "models/audio/Qwen3ASRBackend.hpp"
@@ -489,13 +490,16 @@ public:
     }
     int MaxDecodeWindowWidth() const noexcept override {
         if (dflash2_) return dflash2_->Config().block_size;
-        return mtp_ ? mtp_->ConfiguredWidth() : 1;
+        return mtp_ ? mtp_->MaxWidth() : 1;
     }
     int SpeculativeCapacity() const noexcept override {
         return mtp_ ? mtp_->Capacity() : maxSeqLen_;
     }
-    int ConfiguredMtpWidth() const noexcept override {
-        return mtp_ ? mtp_->ConfiguredWidth() : 1;
+    int MaxMtpWidth() const noexcept override {
+        return mtp_ ? mtp_->MaxWidth() : 1;
+    }
+    void ForceMtpWidth(int width) noexcept override {
+        if (mtp_) mtp_->ForceWidth(width);
     }
     int DFlash2BlockSize() const noexcept override {
         return dflash2_ ? dflash2_->Config().block_size : 1;
@@ -605,7 +609,9 @@ public:
         bool captured = false;
         if (dflash2_ && qs.dflash2State) {
             const bool contiguous = (startPos == 0) || (qs.dflash2Valid && qs.dflash2State->prefix_len == startPos);
-            if (!visionActive && contiguous && !legacyPrefillLogits) {
+            // The drafter consumes target hidden rows, so image rows are ordinary context for it.
+            const bool visionCapturable = session.VisionTextReplayEnabled() && !backend_.is_pipeline_head();
+            if ((!visionActive || visionCapturable) && contiguous && !legacyPrefillLogits) {
                 dflash2_->BeginAuxCapture(ctx, backend_, count);
                 captured = true;
             }
@@ -685,7 +691,8 @@ public:
                 curLen < 1 || curLen + 2 > maxSeqLen) {
                 return std::nullopt;
             }
-            if (q4eSession.HasVisionOrMrope()) return std::nullopt;
+            // Same boundary as MTP: the whole four-token QSA block must be past the explicit MRoPE prompt.
+            if (!q4eSession.CanReplayTextSuffix()) return std::nullopt;
             const int effWidth = std::min(maxWidth > 0 ? maxWidth : blockSize,
                                           std::min(blockSize, maxSeqLen - curLen));
             if (effWidth < 2) return std::nullopt;
@@ -706,8 +713,8 @@ public:
                 return std::nullopt;
             }
             const int effWidth = maxWidth > 0
-                ? std::min(maxWidth, mtp_->ConfiguredWidth())
-                : mtp_->ConfiguredWidth();
+                ? std::min(maxWidth, mtp_->MaxWidth())
+                : mtp_->MaxWidth();
             backend_.LogSessionBoundary(ctx, session, &state, "win-pre", effWidth, -1, pendingToken);
             auto window = mtp_->ForwardWindow(q4eSession, *qs.mtpState, pendingToken, selector, effWidth, sampling);
             backend_.LogSessionBoundary(ctx, session, &state, "win-post", effWidth, -1, window.tokenId);
@@ -1182,7 +1189,7 @@ public:
         if (curLen < 1 || curLen + 2 > cap) return false;
         auto& sess = backend_.DefaultSessionForSpeculative(ctx);
         if (!sess.CanReplayTextSuffix()) return false;
-        outAvailWidth = std::min({mtp_->ConfiguredWidth(), remainingTokens, cap - curLen});
+        outAvailWidth = std::min({mtp_->MaxWidth(), remainingTokens, cap - curLen});
         return outAvailWidth >= 2;
     }
 
@@ -1211,12 +1218,14 @@ public:
         auto& sess = backend_.DefaultSessionForSpeculative(ctx);
         (void)mtp_->ForwardWindow(sess, *legacyMtpState_, warmupIdsHost[0],
                                   [](int) { return false; }, 2, nullptr);
-        for (int w = 2; w <= mtp_->ConfiguredWidth(); ++w) {
+        for (int w = 2; w <= mtp_->MaxWidth(); ++w) {
             if (sess.CurrentLength() + w <= mtp_->Capacity()) {
+                mtp_->ForceWidth(w);
                 (void)mtp_->ForwardWindow(sess, *legacyMtpState_, warmupIdsHost[0],
                                           [](int) { return true; }, w, nullptr);
             }
         }
+        mtp_->ForceWidth(0);
         mtp_->ResetStats();
         backend_.reset();
         mtp_->RestoreSnapshot(*legacyMtpState_, 0);
@@ -1266,6 +1275,8 @@ std::unique_ptr<IModelBackend> CreateModelBackend(ModelFamily family) {
             return std::make_unique<MuseGlimmerBackend>();
         case ModelFamily::MistralLarge5:
             return std::make_unique<MistralLarge5Backend>();
+        case ModelFamily::Dory2:
+            return std::make_unique<Dory2Backend>();
         case ModelFamily::DiffusionGemma:
             return std::make_unique<DiffusionGemmaBnb4Backend>();
         case ModelFamily::Qwen3TTS:
@@ -1287,9 +1298,12 @@ bool ValidateSharedModelSpec(const ModelSpec& spec,
     const bool qwen4exp = expectedFamily == ModelFamily::Qwen4Exp;
     const bool museGlimmer = expectedFamily == ModelFamily::MuseGlimmer;
     const bool mistralLarge5 = expectedFamily == ModelFamily::MistralLarge5;
+    const bool dory2 = expectedFamily == ModelFamily::Dory2;
     const bool supportedQuant =
         (museGlimmer
             ? (spec.is_mlx_affine() && spec.quantization.bits == 4 && spec.quantization.group_size == 64)
+            : dory2
+                ? (spec.is_mlx_affine() && spec.quantization.group_size == 64)
             : mistralLarge5
                 ? spec.is_mlx_mxfp4()
                 : ((spec.is_bitsandbytes_4bit() && spec.quantization.bnb_4bit_quant_type == "nf4") ||
@@ -1301,10 +1315,12 @@ bool ValidateSharedModelSpec(const ModelSpec& spec,
         if (errorMessage) {
             *errorMessage =
                 denseWeights ? (hybrid ? "This shared-model loader requires unquantized Qwen3.5 Hybrid BF16"
+                                       : dory2 ? "This shared-model loader requires unquantized Dory2 BF16"
                                        : "This shared-model loader requires unquantized Qwen3 BF16")
                 : hybrid ? "This shared-model loader requires Qwen3.5 Hybrid NF4 or MLX affine"
                 : qwen4exp ? "This shared-model loader requires Qwen4Exp NF4 or MLX 4-bit"
                 : museGlimmer ? "This shared-model loader requires MuseGlimmer MLX 4-bit (group_size=64)"
+                : dory2 ? "This shared-model loader requires Dory2 MLX affine (group_size=64)"
                 : mistralLarge5 ? "This shared-model loader requires MistralLarge5 MXFP4"
                                 : "This shared-model loader requires Qwen3 NF4 or MLX affine";
         }
