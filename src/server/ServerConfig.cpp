@@ -233,7 +233,13 @@ std::optional<std::string> InferServerBackendFromModelDir(const std::filesystem:
                 }
                 return std::string("qwen4exp_nf4");
             }
-            if (detail) *detail = "Qwen4Exp server backend requires bitsandbytes 4-bit NF4 or MLX 4-bit weights";
+            if (spec.is_ct_pack_int4()) {
+                if (detail) {
+                    *detail = "model_type=" + spec.model_type + ", compressed_tensors_pack_int4_g128";
+                }
+                return std::string("qwen4exp_nf4");
+            }
+            if (detail) *detail = "Qwen4Exp server backend requires bitsandbytes 4-bit NF4, MLX 4-bit, or compressed-tensors W4A16 INT4 weights";
             return std::nullopt;
         case ModelFamily::MuseGlimmer:
             if (spec.is_mlx_affine() && spec.quantization.bits == 4 && spec.quantization.group_size == 64) {

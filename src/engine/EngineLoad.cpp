@@ -105,6 +105,16 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                 return true;
             }
             const auto& quant = spec.quantization;
+            if (spec.is_ct_pack_int4()) {
+                if (spec.family == ModelFamily::Qwen4Exp &&
+                    is_exact_qwen4exp_text_spec(spec.qwen4exp_text)) {
+                    return true;
+                }
+                if (error_message) {
+                    *error_message = "compressed-tensors pack-quantized INT4 g128 is currently supported only for exact Qwen4Exp 35B/80B hybrid specs";
+                }
+                return false;
+            }
             if (spec.is_mlx_affine()) {
                 if (quant.bits != 2 && quant.bits != 3 && quant.bits != 4 &&
                     quant.bits != 5 && quant.bits != 6 && quant.bits != 8) {
@@ -427,7 +437,12 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             }
 
             if (impl_->model_spec_.is_quantized()) {
-                if (impl_->model_spec_.is_mlx_affine()) {
+                if (impl_->model_spec_.is_ct_pack_int4()) {
+                    AILA_LOG_INFO("[ModelSpec] quantization method=compressed_tensors_pack_int4 bits=%d group_size=%d format=%s",
+                                  impl_->model_spec_.quantization.bits,
+                                  impl_->model_spec_.quantization.group_size,
+                                  impl_->model_spec_.quantization.mode.c_str());
+                } else if (impl_->model_spec_.is_mlx_affine()) {
                     AILA_LOG_INFO("[ModelSpec] quantization method=mlx_affine bits=%d group_size=%d mode=%s",
                                   impl_->model_spec_.quantization.bits,
                                   impl_->model_spec_.quantization.group_size,
@@ -494,7 +509,8 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             const bool is_quantized_model =
                 impl_->model_spec_.is_bitsandbytes_4bit() ||
                 impl_->model_spec_.is_mlx_affine() ||
-                impl_->model_spec_.is_mlx_mxfp4();
+                impl_->model_spec_.is_mlx_mxfp4() ||
+                impl_->model_spec_.is_ct_pack_int4();
             if (!is_quantized_model) {
                 std::string merge_error;
                 int merged = aila::lora::LoraLoader::merge_into_weights(*impl_->ctx_, lora_adapter, *impl_->weights_, &merge_error);

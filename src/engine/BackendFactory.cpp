@@ -1310,7 +1310,8 @@ bool ValidateSharedModelSpec(const ModelSpec& spec,
                    ((expectedFamily == ModelFamily::Qwen3Dense ||
                      expectedFamily == ModelFamily::Qwen35Hybrid ||
                      expectedFamily == ModelFamily::Qwen4Exp) &&
-                    spec.is_mlx_affine())));
+                    spec.is_mlx_affine()) ||
+                   (expectedFamily == ModelFamily::Qwen4Exp && spec.is_ct_pack_int4())));
     if (spec.family != expectedFamily || (denseWeights ? spec.is_quantized() : !supportedQuant)) {
         if (errorMessage) {
             *errorMessage =
@@ -1318,7 +1319,7 @@ bool ValidateSharedModelSpec(const ModelSpec& spec,
                                        : dory2 ? "This shared-model loader requires unquantized Dory2 BF16"
                                        : "This shared-model loader requires unquantized Qwen3 BF16")
                 : hybrid ? "This shared-model loader requires Qwen3.5 Hybrid NF4 or MLX affine"
-                : qwen4exp ? "This shared-model loader requires Qwen4Exp NF4 or MLX 4-bit"
+                : qwen4exp ? "This shared-model loader requires Qwen4Exp NF4, MLX 4-bit, or compressed-tensors W4A16 INT4"
                 : museGlimmer ? "This shared-model loader requires MuseGlimmer MLX 4-bit (group_size=64)"
                 : dory2 ? "This shared-model loader requires Dory2 MLX affine (group_size=64)"
                 : mistralLarge5 ? "This shared-model loader requires MistralLarge5 MXFP4"
