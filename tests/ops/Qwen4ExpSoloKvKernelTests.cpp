@@ -369,11 +369,12 @@ void TestEncodeAndSeal(Context& ctx) {
 // ---------------------------------------------------------------------------
 // 2. Path B attention row vs explicit Path A reconstruction (dense + sparse).
 // ---------------------------------------------------------------------------
-void TestAttentionRow(Context& ctx) {
+void TestAttentionRowCase(Context& ctx, Quant qr, Quant qa, const char* tier,
+                          int r_dim, int d_abs) {
     std::mt19937 rng(777001);
-    TestModel m = MakeModel(rng, Quant::kFp8E4m3, Quant::kInt4G64, "int4", 192, 1856);
+    TestModel m = MakeModel(rng, qr, qa, tier, r_dim, d_abs);
     Upload(ctx, m);
-    const int G = m.G, hd = m.hd, r = m.r_dim, d_abs = m.d_abs, H = m.H;
+    const int G = m.G, hd = m.hd, r = m.r_dim, H = m.H;
     const float sm_scale = 1.0f / std::sqrt(static_cast<float>(hd));
     const float theta = 10000000.0f;
     const int window_start = 6;
@@ -476,9 +477,16 @@ void TestAttentionRow(Context& ctx) {
         }
         expect(max_diff_s < 2e-2f, "attention sparse layer " + std::to_string(l) +
                                        " max_diff=" + std::to_string(max_diff_s));
-        std::cout << "[PASS] SoloKV attention row layer=" << l
+        std::cout << "[PASS] SoloKV attention row tier=" << tier << " layer=" << l
                   << " dense_max=" << max_diff << " sparse_max=" << max_diff_s << "\n";
     }
+}
+
+void TestAttentionRow(Context& ctx) {
+    TestAttentionRowCase(ctx, Quant::kBf16, Quant::kBf16, "bf16", 192, 1856);
+    TestAttentionRowCase(ctx, Quant::kBf16, Quant::kFp8E4m3, "fp8", 192, 1856);
+    TestAttentionRowCase(ctx, Quant::kFp8E4m3, Quant::kInt4G64, "int4", 192, 1856);
+    TestAttentionRowCase(ctx, Quant::kFp8E4m3, Quant::kInt4G64, "extreme", 64, 960);
 }
 
 } // namespace
