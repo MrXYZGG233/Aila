@@ -2,6 +2,7 @@
 // Deterministic data only; the synthetic safetensors file is written to the system
 // temp directory and removed again.
 #include "models/qwen4_exp/Qwen4ExpSoloKv.hpp"
+#include "models/qwen4_exp/Qwen4ExpSoloKvConfig.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -871,6 +872,114 @@ void TestRopeAndAttentionHelpers() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 9. Cache resolution / auto-discovery (Qwen4ExpSoloKvConfig.hpp).
+// ---------------------------------------------------------------------------
+std::vector<uint8_t> BuildResolverImage(const SynthSpec& spec) {
+    const int Gd_rot = spec.G * spec.d_rot, Gd_nope = spec.G * (spec.hd - spec.d_rot), Ghd = spec.G * spec.hd;
+    auto zeros = [](size_t elems, size_t bytes_per) {
+        return std::vector<uint8_t>(elems * bytes_per, 0);
+    };
+    const std::vector<SynthTensor> tensors = {
+        {"E_k_rope", "BF16", {spec.L_fa, spec.r_dim, Gd_rot}, zeros(size_t(spec.L_fa) * spec.r_dim * Gd_rot, 2)},
+        {"D_k_rope", "BF16", {spec.L_fa, Gd_rot, spec.r_dim}, zeros(size_t(spec.L_fa) * Gd_rot * spec.r_dim, 2)},
+        {"E_k_nope", "BF16", {spec.L_fa, spec.d_abs, Gd_nope}, zeros(size_t(spec.L_fa) * spec.d_abs * Gd_nope, 2)},
+        {"D_k_nope", "BF16", {spec.L_fa, Gd_nope, spec.d_abs}, zeros(size_t(spec.L_fa) * Gd_nope * spec.d_abs, 2)},
+        {"E_v", "BF16", {spec.L_fa, spec.d_abs, Ghd}, zeros(size_t(spec.L_fa) * spec.d_abs * Ghd, 2)},
+        {"D_v", "BF16", {spec.L_fa, Ghd, spec.d_abs}, zeros(size_t(spec.L_fa) * Ghd * spec.d_abs, 2)},
+        {"far_k_log_scale", "F32", {spec.L_fa, spec.G}, zeros(size_t(spec.L_fa) * spec.G, 4)},
+    };
+    return BuildSafetensors(MakeMeta(spec), tensors);
+}
+
+void TestCacheResolver() {
+    namespace fs = std::filesystem;
+    SynthSpec spec;  // L_fa=3, G=2, hd=16, d_rot=8, r_dim=64, d_abs=64, tier int4
+    const std::vector<uint8_t> image = BuildResolverImage(spec);
+    const fs::path root = fs::temp_directory_path() / "AilaQwen4ExpSoloKvResolverTests";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const fs::path caches = root / "solokv_caches";
+    fs::create_directories(caches);
+    auto write = [&](const fs::path& p) {
+        std::ofstream ofs(p, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(image.data()), std::streamsize(image.size()));
+    };
+    const fs::path int4_path = caches / "solokv_int4.safetensors";
+    const fs::path fp8_path = caches / "solokv_fp8.safetensors";
+    write(int4_path);
+    write(fp8_path);
+
+    ExpectedTopology expected;
+    expected.L_fa = spec.L_fa;
+    expected.G = spec.G;
+    expected.hd = spec.hd;
+    expected.d_rot = spec.d_rot;
+    ResolvedCacheConfig out;
+    std::string err;
+
+    // Master off / SOLOKV_DISABLE override never enables or allocates anything.
+    Expect(ResolveSoloKvCache(root.string(), "", "", false, false, expected, out, err) && !out.enabled,
+           "master flag off must resolve to disabled");
+    Expect(ResolveSoloKvCache(root.string(), "", "", true, true, expected, out, err) && !out.enabled,
+           "disable override must force SoloKV off");
+
+    // Auto-discovery under <model_dir>/solokv_caches defaults to int4.
+    Expect(ResolveSoloKvCache(root.string(), "", "", true, false, expected, out, err),
+           "auto-discovery must succeed: " + err);
+    Expect(out.enabled && out.path == int4_path.string(), "auto-discovery must prefer solokv_int4.safetensors");
+    Expect(out.layout.row_bytes == 128, "int4 64/64 resolver layout row_bytes must be 128");
+    Expect(out.meta.format == "solokv_v2" && out.meta.tier == "int4", "resolved metadata must be populated");
+
+    // Explicit tier picks the matching file.
+    Expect(ResolveSoloKvCache(root.string(), "", "fp8", true, false, expected, out, err) &&
+               out.enabled && out.path == fp8_path.string(),
+           "explicit tier fp8 must select solokv_fp8.safetensors");
+    Expect(!ResolveSoloKvCache(root.string(), "", "extreme", true, false, expected, out, err),
+           "missing explicit tier file must fail");
+    Expect(!ResolveSoloKvCache(root.string(), "", "q99", true, false, expected, out, err),
+           "unknown tier name must fail");
+
+    // Explicit file path via AILA_Q4E_SOLOKV_CACHES, and missing paths fail cleanly.
+    Expect(ResolveSoloKvCache("", int4_path.string(), "", true, false, expected, out, err) &&
+               out.enabled && out.path == int4_path.string(),
+           "explicit cache file must load without a model directory");
+    Expect(!ResolveSoloKvCache("", "", "", true, false, expected, out, err),
+           "enabled SoloKV without model_dir or cache path must fail");
+    const fs::path empty_dir = root / "empty_dir";
+    fs::create_directories(empty_dir);
+    Expect(!ResolveSoloKvCache(empty_dir.string(), "", "", true, false, expected, out, err),
+           "empty cache directory must fail cleanly");
+
+    // Topology mismatch must be rejected (L_fa, G, hd or d_rot).
+    ExpectedTopology bad = expected;
+    bad.L_fa = spec.L_fa + 1;
+    Expect(!ResolveSoloKvCache(root.string(), int4_path.string(), "", true, false, bad, out, err),
+           "L_fa topology mismatch must be rejected");
+    bad = expected;
+    bad.G = spec.G + 1;
+    Expect(!ResolveSoloKvCache(root.string(), int4_path.string(), "", true, false, bad, out, err),
+           "G topology mismatch must be rejected");
+    bad = expected;
+    bad.hd = spec.hd + 1;
+    Expect(!ResolveSoloKvCache(root.string(), int4_path.string(), "", true, false, bad, out, err),
+           "hd topology mismatch must be rejected");
+    bad = expected;
+    bad.d_rot = spec.d_rot + 8;
+    Expect(!ResolveSoloKvCache(root.string(), int4_path.string(), "", true, false, bad, out, err),
+           "d_rot topology mismatch must be rejected");
+
+    // A directory with a single arbitrary-named .safetensors file falls back to it.
+    const fs::path single = root / "single_cache";
+    fs::create_directories(single);
+    const fs::path odd = single / "custom_name.safetensors";
+    write(odd);
+    Expect(ResolveSoloKvCache("", single.string(), "", true, false, expected, out, err) &&
+               out.enabled && out.path == odd.string(),
+           "single .safetensors directory fallback must load");
+    fs::remove_all(root, ec);
+}
+
 } // namespace
 
 int main() {
@@ -883,6 +992,7 @@ int main() {
         TestPathEquivalenceAllTiers();
         TestFullRope();
         TestRopeAndAttentionHelpers();
+        TestCacheResolver();
         std::cout << "Qwen4ExpSoloKvTests passed\n";
         return 0;
     } catch (const std::exception& error) {

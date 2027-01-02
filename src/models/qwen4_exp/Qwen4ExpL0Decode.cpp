@@ -349,6 +349,7 @@ void fill_kv_stream_write_desc(aurex::KvStreamWriteDesc& dst,
 } // namespace
 
 bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int rows, bool sparse_phase, int plan_way) {
+    if (solokv_enabled_) return false;
     if (rows < 1 || rows > 4) return false;
     const bool dims_ok =
         (hidden_size_ == 2560 && cfg_.hc_lowrank == 320 && cfg_.num_experts == 512) ||
@@ -1275,6 +1276,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
 bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
     Context& ctx, Session& session, const int* tokenIdsDevice,
     const ForwardOptions& options, int count) {
+    if (solokv_enabled_) return false;
     if (count < 1 || count > 4) return false;
     static const bool s_l0_decode = aila::env::read_flag("AILA_Q4E_L0_DECODE", true);
     if (!s_l0_decode) return false;
@@ -2876,6 +2878,7 @@ std::unique_ptr<Qwen4ExpL0DecodePlan> Qwen4ExpBnb4Backend::BuildL0BatchDecodePla
 bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecode(
     Context& ctx, const std::vector<Session*>& sessions,
     const int* tokenIdsDevice, const int* hostTokenIds) {
+    if (solokv_enabled_) return false;
     const int count = static_cast<int>(sessions.size());
     if (count < 2 || count > 4) return false;
     static const bool s_l0_decode = aila::env::read_flag("AILA_Q4E_L0_DECODE", true);
@@ -3599,6 +3602,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardDecodeBatch(
 bool Qwen4ExpBnb4Backend::TryForwardL0DecodeStage(
     Context& ctx, Session& session, const int* tokenIdsDevice,
     const ForwardOptions& options, int count) {
+    if (solokv_enabled_) return false;
     if (!is_pipeline_head()) {
         return TryForwardL0Decode(ctx, session, tokenIdsDevice, options, count);
     }
@@ -3670,6 +3674,7 @@ bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecodeStage(
     Context& ctx, const std::vector<Session*>& sessions,
     const int* tokenIdsDevice, const int* hostTokenIds,
     bool skipLogitsD2DIfL0Argmax) {
+    if (solokv_enabled_) return false;
     if (!is_pipeline_head()) {
         return TryForwardL0BatchDecode(ctx, sessions, tokenIdsDevice, hostTokenIds);
     }

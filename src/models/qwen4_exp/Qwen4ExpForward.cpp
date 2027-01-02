@@ -794,11 +794,11 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
             return ForwardPrefillPipelined(ctx, session, tokenIdsDevice, count, options, micro_chunk);
         }
     }
-    if (count == 1 && lastTokenOnly && !dflash2_capture_.aux_hidden_concat_dev && TryForwardL0DecodeStage(ctx, session, tokenIdsDevice, options, 1)) {
+    if (!solokv_enabled_ && count == 1 && lastTokenOnly && !dflash2_capture_.aux_hidden_concat_dev && TryForwardL0DecodeStage(ctx, session, tokenIdsDevice, options, 1)) {
         ++consecutive_b1_decode_steps_;
         return lastTokenLogits_;
     }
-    if (count >= 2 && count <= 4 && !lastTokenOnly && options.decode_verification &&
+    if (!solokv_enabled_ && count >= 2 && count <= 4 && !lastTokenOnly && options.decode_verification &&
         TryForwardL0DecodeStage(ctx, session, tokenIdsDevice, options, count)) {
         consecutive_b1_decode_steps_ = 0;
         return lastTokenLogits_;
@@ -810,6 +810,17 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         consecutive_b1_decode_steps_ = 0;
     }
     ensure_runtime_buffers(ctx, count);
+    if (solokv_enabled_) {
+        if (!session.solokv_enabled_ || !session.solokv_slot_.valid() ||
+            session.solokv_row_bytes_ != solokv_layout_.row_bytes) {
+            throw std::invalid_argument("Qwen4Exp SoloKV session slot does not match the loaded cache layout");
+        }
+        if (session.HasVisionOrMrope()) {
+            throw std::invalid_argument("Qwen4Exp SoloKV does not support vision embedding overrides or MRoPE positions");
+        }
+        solokv_window_start_ = start_pos;
+        solokv_window_rows_ = count;
+    }
     if (moe_compact_tile_ && count > 4) ctx.queue().memset(buf_.moe_compact_invalid.data(),0,sizeof(int));
     StateSnapshot* interior = checkpoint_after > 0
         ? &ReserveSnapshot(session, start_pos + checkpoint_after) : nullptr;

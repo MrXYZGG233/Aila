@@ -9,6 +9,122 @@
 
 using bf16 = sycl::ext::oneapi::bfloat16;
 
+// ============================================================================
+// SoloKV (DELOS) helpers: cross-layer encode, seal, current-window K/V staging
+// and single-row Path B attention. See docs/models/Qwen4Exp_A770.md.
+// ============================================================================
+void Qwen4ExpBnb4Backend::SoloKvEncodeRows(
+    Context& ctx, int l_fa, const bf16* k_pre, const bf16* v_raw,
+    int row_stride, int rows, int start_pos) {
+    if (!solokv_enabled_ || rows <= 0) return;
+    if (l_fa < 0 || l_fa >= solokv_l_fa_) {
+        throw std::runtime_error("Qwen4Exp SoloKV: encode layer ordinal out of range");
+    }
+    if (row_stride < full_kv_dim_) {
+        throw std::runtime_error("Qwen4Exp SoloKV: encode row stride smaller than G*hd");
+    }
+    const int stage_row0 = start_pos - solokv_window_start_;
+    if (stage_row0 < 0 || stage_row0 + rows > solokv_window_rows_ ||
+        !solokv_stage_rope_.valid() || !solokv_stage_abs_.valid()) {
+        throw std::runtime_error("Qwen4Exp SoloKV: encode window out of range");
+    }
+    ops::solokv_encode_accumulate(
+        ctx, solokv_weights_, l_fa, /*overwrite=*/l_fa == 0,
+        k_pre, v_raw, row_stride, rows,
+        solokv_stage_rope_.data_as<float>(), solokv_stage_abs_.data_as<float>(),
+        stage_row0, solokv_meta_.r_dim(), solokv_meta_.d_abs);
+}
+
+void Qwen4ExpBnb4Backend::SoloKvSealRows(
+    Context& ctx, Session& session, int l_fa, int rows, int start_pos) {
+    if (!solokv_enabled_ || rows <= 0) return;
+    if (!session.solokv_enabled_ || !session.solokv_slot_.valid() ||
+        session.solokv_row_bytes_ != solokv_layout_.row_bytes) {
+        throw std::runtime_error("Qwen4Exp SoloKV: session has no matching shared slot");
+    }
+    const int stage_row0 = start_pos - solokv_window_start_;
+    if (stage_row0 < 0 || stage_row0 + rows > solokv_window_rows_ ||
+        !solokv_stage_rope_.valid() || !solokv_stage_abs_.valid()) {
+        throw std::runtime_error("Qwen4Exp SoloKV: seal window out of range");
+    }
+    if (start_pos + rows > session.Capacity()) {
+        throw std::runtime_error("Qwen4Exp SoloKV: seal position exceeds session capacity");
+    }
+    ops::solokv_seal_rows(
+        ctx, solokv_weights_, l_fa,
+        solokv_stage_rope_.data_as<float>(), solokv_stage_abs_.data_as<float>(),
+        stage_row0, rows, solokv_meta_.r_dim(), solokv_meta_.d_abs,
+        session.solokv_slot_.data_as<uint8_t>(), start_pos);
+}
+
+void Qwen4ExpBnb4Backend::SoloKvStoreCurrentKV(
+    Context& ctx, const bf16* k_rot, const bf16* v_raw,
+    int row_stride, int rows, int start_pos) {
+    if (!solokv_enabled_ || rows <= 0) return;
+    if (row_stride < full_kv_dim_) {
+        throw std::runtime_error("Qwen4Exp SoloKV: current KV row stride smaller than G*hd");
+    }
+    const int row0 = start_pos - solokv_window_start_;
+    if (row0 < 0 || row0 + rows > solokv_window_rows_ ||
+        !solokv_cur_k_.valid() || !solokv_cur_v_.valid()) {
+        throw std::runtime_error("Qwen4Exp SoloKV: current KV window out of range");
+    }
+    const size_t stride_elems = static_cast<size_t>(solokv_cur_k_.shape(1));
+    if (row_stride == static_cast<int>(stride_elems)) {
+        const size_t bytes = static_cast<size_t>(rows) * stride_elems * sizeof(bf16);
+        ctx.queue().memcpy(solokv_cur_k_.data_as<bf16>() + static_cast<size_t>(row0) * stride_elems,
+                           k_rot, bytes);
+        ctx.queue().memcpy(solokv_cur_v_.data_as<bf16>() + static_cast<size_t>(row0) * stride_elems,
+                           v_raw, bytes);
+    } else {
+        for (int r = 0; r < rows; ++r) {
+            ctx.queue().memcpy(solokv_cur_k_.data_as<bf16>() +
+                                   static_cast<size_t>(row0 + r) * stride_elems,
+                               k_rot + static_cast<size_t>(r) * row_stride,
+                               stride_elems * sizeof(bf16));
+            ctx.queue().memcpy(solokv_cur_v_.data_as<bf16>() +
+                                   static_cast<size_t>(row0 + r) * stride_elems,
+                               v_raw + static_cast<size_t>(r) * row_stride,
+                               stride_elems * sizeof(bf16));
+        }
+    }
+}
+
+void Qwen4ExpBnb4Backend::SoloKvAttendRow(
+    Context& ctx, const Session& session, int l_fa,
+    const bf16* q_row, const bf16* z_row, bf16* out_row,
+    int abs_pos, bool dense, const int* active_tokens, int num_active) {
+    if (!solokv_enabled_) return;
+    if (!session.solokv_enabled_ || !session.solokv_slot_.valid() ||
+        session.solokv_row_bytes_ != solokv_layout_.row_bytes) {
+        throw std::runtime_error("Qwen4Exp SoloKV: session has no matching shared slot");
+    }
+    const int cur_row = abs_pos - solokv_window_start_;
+    if (cur_row < 0 || cur_row >= solokv_window_rows_ ||
+        !solokv_cur_k_.valid() || !solokv_cur_v_.valid() || !solokv_rope_scores_.valid()) {
+        throw std::runtime_error("Qwen4Exp SoloKV: attention row outside current window");
+    }
+    if (!dense && (num_active <= 0 || active_tokens == nullptr)) {
+        throw std::runtime_error("Qwen4Exp SoloKV: sparse attention without active tokens");
+    }
+    const int ratio = cfg_.indexer_compress_ratio > 0 ? cfg_.indexer_compress_ratio : 4;
+    const int block_topk = (cfg_.indexer_budget > 0 ? cfg_.indexer_budget : 2048) / ratio;
+    const int max_tokens = std::max(1, block_topk * ratio + ratio);
+    const int num_tokens = dense ? (abs_pos + 1) : num_active;
+    if (num_tokens > max_tokens) {
+        throw std::runtime_error("Qwen4Exp SoloKV: attention token count exceeds rope score scratch");
+    }
+    ops::solokv_attention_row(
+        ctx, solokv_weights_, l_fa, full_q_heads_,
+        q_row, z_row, out_row,
+        solokv_cur_k_.data_as<bf16>(), solokv_cur_v_.data_as<bf16>(), cur_row,
+        solokv_window_start_, dense, active_tokens, num_active,
+        session.solokv_slot_.data_as<uint8_t>(), 0,
+        1.0f / std::sqrt(static_cast<float>(full_head_dim_)),
+        cfg_.rope.rope_theta,
+        solokv_rope_scores_.data_as<float>(), num_tokens);
+}
+
 // Per-layer attention tile. The input/output banks belong to the entire routing
 // window, while QKV, GDN intermediates and score scratch belong to this tile.
 // All submitted work shares the in-order compute queue; no state is published
@@ -20,6 +136,8 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
     auto& cache = session.layerCaches_[L];
     const int cached_len = start_pos + count;
     constexpr int full_rotary_dim = 64;
+    const bool solo = solokv_enabled_;
+    const int solo_l_fa = L / 4;
     const bool small_rows_decode =
         (verify_rows_alignment_ || verify_decode_kernels_) &&
         count >= 2 && count <= 4;
@@ -265,28 +383,52 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
             cache.kv_stream_enabled ? &stream_write_target : nullptr;
         if (count == 1) {
             project_decode(layer.qkv_proj, input, buf_.full_qkv, 2);
-            bf16* fused_ptr = static_cast<bf16*>(buf_.full_qkv.data());
-            Tensor q_gate_view = Tensor::view(ctx, fused_ptr, {1, (int64_t)full_q_proj_dim_});
-            Tensor k_view = Tensor::view(ctx, fused_ptr + full_q_proj_dim_, {1, (int64_t)full_kv_dim_});
-            Tensor v_view = Tensor::view(ctx, fused_ptr + full_q_proj_dim_ + full_kv_dim_, {1, (int64_t)full_kv_dim_});
+            if (solo) {
+                // SoloKV needs the post-k-norm / pre-RoPE K as well as raw V for
+                // the cross-layer encoder, so bypass the fused cache-writing prepare.
+                ops::split_qgkv(ctx, buf_.full_qkv, buf_.q, buf_.z, buf_.k, buf_.v, 1,
+                                full_q_heads_, full_kv_heads_, full_head_dim_);
+                ops::head_rms_norm(ctx, buf_.q, *layer.q_norm_weight, cfg_.rms_norm_eps, 1,
+                                   full_q_heads_, full_head_dim_);
+                ops::head_rms_norm(ctx, buf_.k, *layer.k_norm_weight, cfg_.rms_norm_eps, 1,
+                                   full_kv_heads_, full_head_dim_);
+                SoloKvEncodeRows(ctx, solo_l_fa, buf_.k.data_as<bf16>(), buf_.v.data_as<bf16>(),
+                                 full_kv_dim_, 1, start_pos);
+                ops::apply_rope_partial(ctx, buf_.q, buf_.k, 1, start_pos,
+                                        full_q_heads_, full_kv_heads_, full_head_dim_, full_rotary_dim,
+                                        cfg_.rope.rope_theta, cfg_.rope.mrope_interleaved,
+                                        (session.mropePosT_.valid() ? session.mropePosT_.data_as<int>() : nullptr),
+                                        (session.mropePosH_.valid() ? session.mropePosH_.data_as<int>() : nullptr),
+                                        (session.mropePosW_.valid() ? session.mropePosW_.data_as<int>() : nullptr),
+                                        session.mropePromptLength_, session.mropeTextPositionDelta_,
+                                        cfg_.rope.mrope_section[0], cfg_.rope.mrope_section[1],
+                                        cfg_.rope.mrope_section[2]);
+                SoloKvStoreCurrentKV(ctx, buf_.k.data_as<bf16>(), buf_.v.data_as<bf16>(),
+                                     full_kv_dim_, 1, start_pos);
+            } else {
+                bf16* fused_ptr = static_cast<bf16*>(buf_.full_qkv.data());
+                Tensor q_gate_view = Tensor::view(ctx, fused_ptr, {1, (int64_t)full_q_proj_dim_});
+                Tensor k_view = Tensor::view(ctx, fused_ptr + full_q_proj_dim_, {1, (int64_t)full_kv_dim_});
+                Tensor v_view = Tensor::view(ctx, fused_ptr + full_q_proj_dim_ + full_kv_dim_, {1, (int64_t)full_kv_dim_});
 
-            ops::decode_prepare_qgkv_packed_partial(
-                ctx, q_gate_view, k_view, v_view,
-                buf_.q, buf_.z,
-                *layer.q_norm_weight, *layer.k_norm_weight,
-                cache.k, cache.v, start_pos,
-                full_q_heads_, full_kv_heads_, full_head_dim_,
-                cfg_.rms_norm_eps, full_rotary_dim,
-                cfg_.rope.rope_theta,
-                cfg_.rope.mrope_interleaved,
-                (session.mropePosT_.valid() ? session.mropePosT_.data_as<int>() : nullptr), (session.mropePosH_.valid() ? session.mropePosH_.data_as<int>() : nullptr), (session.mropePosW_.valid() ? session.mropePosW_.data_as<int>() : nullptr),
-                session.mropePromptLength_, session.mropeTextPositionDelta_,
-                cfg_.rope.mrope_section[0],
-                cfg_.rope.mrope_section[1],
-                cfg_.rope.mrope_section[2],
-                cache.k_scale.valid() ? &cache.k_scale : nullptr,
-                cache.v_scale.valid() ? &cache.v_scale : nullptr,
-                1, 0, stream_write_ptr);
+                ops::decode_prepare_qgkv_packed_partial(
+                    ctx, q_gate_view, k_view, v_view,
+                    buf_.q, buf_.z,
+                    *layer.q_norm_weight, *layer.k_norm_weight,
+                    cache.k, cache.v, start_pos,
+                    full_q_heads_, full_kv_heads_, full_head_dim_,
+                    cfg_.rms_norm_eps, full_rotary_dim,
+                    cfg_.rope.rope_theta,
+                    cfg_.rope.mrope_interleaved,
+                    (session.mropePosT_.valid() ? session.mropePosT_.data_as<int>() : nullptr), (session.mropePosH_.valid() ? session.mropePosH_.data_as<int>() : nullptr), (session.mropePosW_.valid() ? session.mropePosW_.data_as<int>() : nullptr),
+                    session.mropePromptLength_, session.mropeTextPositionDelta_,
+                    cfg_.rope.mrope_section[0],
+                    cfg_.rope.mrope_section[1],
+                    cfg_.rope.mrope_section[2],
+                    cache.k_scale.valid() ? &cache.k_scale : nullptr,
+                    cache.v_scale.valid() ? &cache.v_scale : nullptr,
+                    1, 0, stream_write_ptr);
+            }
 
             const int* active_indices = nullptr;
             int num_active_tokens = 0;
@@ -337,7 +479,7 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
                     DenseLinear(ctx, layer.index_qk_proj, layer.index_qk_weight, input, buf_.indexer_qk,
                                 1, indexer_out_dim, hidden_size_);
 
-                    if (s_qsa_block_native || cache.kv_stream_enabled) {
+                    if ((s_qsa_block_native && !solo) || cache.kv_stream_enabled) {
                         num_active_blocks = ops::qsa_prepare_causal_query_and_select_blocks(
                             ctx, buf_.indexer_qk, *layer.index_q_norm_weight, *layer.index_k_norm_weight,
                             cache.indexer_k, buf_.indexer_q, buf_.indexer_block_scores,
@@ -397,13 +539,24 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
                 }
             }
 
-            ops::attention_decode(
-                ctx, buf_.q, cache.k, cache.v, buf_.attn_out, buf_.decode_scores,
-                full_q_heads_, full_kv_heads_, full_head_dim_, cached_len,
-                &buf_.decode_attn_partials, &buf_.z, active_indices, num_active_tokens,
-                active_blocks, num_active_blocks,
-                cache.k_scale.valid() ? &cache.k_scale : nullptr,
-                cache.v_scale.valid() ? &cache.v_scale : nullptr);
+            if (solo) {
+                const bool dense = (num_active_tokens == 0);
+                SoloKvAttendRow(ctx, session, solo_l_fa,
+                    buf_.q.data_as<bf16>(), buf_.z.data_as<bf16>(), buf_.attn_out.data_as<bf16>(),
+                    start_pos, dense, dense ? nullptr : active_indices,
+                    dense ? 0 : num_active_tokens);
+                if (solo_l_fa == solokv_l_fa_ - 1) {
+                    SoloKvSealRows(ctx, session, solo_l_fa, 1, start_pos);
+                }
+            } else {
+                ops::attention_decode(
+                    ctx, buf_.q, cache.k, cache.v, buf_.attn_out, buf_.decode_scores,
+                    full_q_heads_, full_kv_heads_, full_head_dim_, cached_len,
+                    &buf_.decode_attn_partials, &buf_.z, active_indices, num_active_tokens,
+                    active_blocks, num_active_blocks,
+                    cache.k_scale.valid() ? &cache.k_scale : nullptr,
+                    cache.v_scale.valid() ? &cache.v_scale : nullptr);
+            }
 
             project_decode(layer.o_proj, buf_.attn_out, output, 3);
         } else {
@@ -497,7 +650,7 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
 
             project_prefill(layer.qkv_proj, input, buf_.full_qkv);
             static const bool verify_decode_prepare = aila::env::read_flag("AILA_Q4E_VERIFY_DECODE_PREPARE", true);
-            if (verify_decode_prepare && allowQ8 && !interior && count >= 2 && count <= 4 && start_pos > 0) {
+            if (!solo && verify_decode_prepare && allowQ8 && !interior && count >= 2 && count <= 4 && start_pos > 0) {
                 // The same per-row RMSNorm/RoPE arithmetic and KV writes as decode,
                 // launched in one multi-row grid.
                 bf16* packed = buf_.full_qkv.data_as<bf16>();
@@ -526,6 +679,11 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
 
                 ops::head_rms_norm(ctx, buf_.q, *layer.q_norm_weight, cfg_.rms_norm_eps, count, full_q_heads_, full_head_dim_);
                 ops::head_rms_norm(ctx, buf_.k, *layer.k_norm_weight, cfg_.rms_norm_eps, count, full_kv_heads_, full_head_dim_);
+                if (solo) {
+                    // k_pre (post k-norm, pre-RoPE) and raw v feed the shared slot encoder.
+                    SoloKvEncodeRows(ctx, solo_l_fa, buf_.k.data_as<bf16>(), buf_.v.data_as<bf16>(),
+                                     full_kv_dim_, count, start_pos);
+                }
 
                 ops::apply_rope_partial(ctx, buf_.q, buf_.k, count, start_pos,
                                         full_q_heads_, full_kv_heads_, full_head_dim_, full_rotary_dim,
@@ -536,7 +694,20 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
                                         cfg_.rope.mrope_section[1],
                                         cfg_.rope.mrope_section[2]);
 
-                if (count > 1) {
+                if (solo) {
+                    // Keep this layer's exact post-RoPE K and raw V for the whole
+                    // forward window (across prefill attention tiles).
+                    SoloKvStoreCurrentKV(ctx, buf_.k.data_as<bf16>(), buf_.v.data_as<bf16>(),
+                                         full_kv_dim_, count, start_pos);
+                    if (solokv_exact_k_.valid() && solokv_exact_v_.valid() && count > 1) {
+                        const int exact_off = start_pos - solokv_window_start_;
+                        const int exact_stride = static_cast<int>(solokv_exact_k_.shape(1));
+                        ops::copy_to_cache(ctx, buf_.k, solokv_exact_k_, count, exact_off,
+                                           full_kv_heads_, full_head_dim_, exact_stride);
+                        ops::copy_to_cache(ctx, buf_.v, solokv_exact_v_, count, exact_off,
+                                           full_kv_heads_, full_head_dim_, exact_stride);
+                    }
+                } else if (count > 1) {
                     const int cache_stride = cache.kv_stream_enabled
                         ? static_cast<int>(cache.k.shape(1)) : session.Capacity();
                     ops::copy_to_cache(ctx, buf_.k, cache.k, count, start_pos, full_kv_heads_, full_head_dim_, cache_stride,
@@ -565,7 +736,9 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
                 bf16* attn_out_base = buf_.attn_out.data_as<bf16>();
 
                 static const bool s_batched_qsa_prefill = aila::env::read_flag("AILA_QSA_BATCHED_PREFILL", true);
-                if (s_batched_qsa_prefill && cache.indexer_compressed_k.valid()) {
+                const bool solo_cold_window = solo && solokv_window_start_ == 0;
+                if (s_batched_qsa_prefill && cache.indexer_compressed_k.valid() &&
+                    (!solo || (solo_cold_window && solokv_exact_k_.valid() && solokv_exact_v_.valid()))) {
                     // Phase P2 (R4d): Reentrant fused pre-indexer (raw K caching + block compression + Q norm/RoPE)
                     ops::qsa_pre_indexer_batched(
                         ctx, buf_.indexer_qk, *layer.index_q_norm_weight, *layer.index_k_norm_weight,
@@ -705,10 +878,14 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
                                 }
                             }
                         } else {
-                            Tensor& attn_k = cache.kv_stream_enabled ? stage_k : cache.k;
-                            Tensor& attn_v = cache.kv_stream_enabled ? stage_v : cache.v;
-                            const Tensor* attn_ks = cache.kv_stream_enabled ? &stage_k_scale : &cache.k_scale;
-                            const Tensor* attn_vs = cache.kv_stream_enabled ? &stage_v_scale : &cache.v_scale;
+                            Tensor& attn_k = cache.kv_stream_enabled
+                                ? stage_k : (solo ? solokv_exact_k_ : cache.k);
+                            Tensor& attn_v = cache.kv_stream_enabled
+                                ? stage_v : (solo ? solokv_exact_v_ : cache.v);
+                            const Tensor* attn_ks = cache.kv_stream_enabled
+                                ? &stage_k_scale : (solo ? nullptr : &cache.k_scale);
+                            const Tensor* attn_vs = cache.kv_stream_enabled
+                                ? &stage_v_scale : (solo ? nullptr : &cache.v_scale);
                             ops::attention_prefill_qsa_batched(
                                 ctx, q_full_tile, attn_k, attn_v, buf_.qsa_tile_active_blocks, attn_out_tile,
                                 tile_count, tile_start_pos, full_q_heads_, full_kv_heads_, full_head_dim_,
@@ -777,6 +954,17 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
                             (s_qsa_compressed_k && cache.indexer_compressed_k.valid() ? &cache.indexer_compressed_k : nullptr),
                             &cache.num_compressed_blocks);
                         const int visible_len = pos + 1;
+                        if (solo) {
+                            const bool dense = (num_active_tokens == 0);
+                            SoloKvAttendRow(ctx, session, solo_l_fa,
+                                q_base + static_cast<size_t>(row) * q_dim,
+                                z_base + static_cast<size_t>(row) * q_dim,
+                                attn_out_base + static_cast<size_t>(row) * q_dim,
+                                pos, dense,
+                                dense ? nullptr : buf_.indexer_active_tokens.data_as<int>(),
+                                dense ? 0 : num_active_tokens);
+                            continue;
+                        }
                         int attention_active_tokens = num_active_tokens;
                         if (attention_active_tokens == 0) {
                             // Keep prefill causal semantics independent of optional decode
@@ -800,6 +988,9 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
                             buf_.indexer_active_tokens.data_as<int>(), attention_active_tokens,
                             nullptr, 0, fb_ks, fb_vs);
                     }
+                }
+                if (solo && solo_l_fa == solokv_l_fa_ - 1) {
+                    SoloKvSealRows(ctx, session, solo_l_fa, count, start_pos);
                 }
                 project_prefill(layer.o_proj, buf_.attn_out, output);
             } else {
@@ -832,7 +1023,7 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
                 static const bool verify_attention_pair = aila::env::read_flag("AILA_Q4E_VERIFY_ATTN_PAIR", true);
                 static const int decode_window = aila::env::read_int_raw("AILA_ATTN_DECODE_WINDOW", 0);
                 static const int decode_sink = aila::env::read_int_raw("AILA_ATTN_DECODE_SINK", 0);
-                if (verify_decode_attention && verify_attention_pair && allowQ8 && full_q_heads_ == 24 && count >= 2 && count <= 4 &&
+                if (!solo && verify_decode_attention && verify_attention_pair && allowQ8 && full_q_heads_ == 24 && count >= 2 && count <= 4 &&
                     start_pos + 1 >= 1 && !interior && decode_window <= 0 && decode_sink <= 0 &&
                     !cache.kv_stream_enabled &&
                     cache.k.dtype()==aila::DType::bf16 &&
@@ -864,7 +1055,7 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
                             cache.k_scale.valid() ? &cache.k_scale : nullptr,
                             cache.v_scale.valid() ? &cache.v_scale : nullptr);
                     }
-                } else if (verify_decode_attention && allowQ8 && count <= 4 && !interior &&
+                } else if (!solo && verify_decode_attention && allowQ8 && count <= 4 && !interior &&
                     decode_window <= 0 && decode_sink <= 0) {
                     // Verification queries share KV storage but each sees only its
                     // own causal prefix. Reuse decode's exact-merge and fused gate;
@@ -911,6 +1102,17 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
                     }
                 } else if (start_pos == 0) {
                     ops::attention_prefill(ctx, buf_.q, buf_.k, buf_.v, buf_.attn_out, buf_.scores, count, full_q_heads_, full_kv_heads_, full_head_dim_, &buf_.z);
+                } else if (solo) {
+                    // Historical tokens [0, window_start) come from the shared slot;
+                    // current-window tokens attend causally from exact per-layer K/V.
+                    const int q_dim = full_q_heads_ * full_head_dim_;
+                    for (int row = 0; row < count; ++row) {
+                        SoloKvAttendRow(ctx, session, solo_l_fa,
+                            buf_.q.data_as<bf16>() + static_cast<size_t>(row) * q_dim,
+                            buf_.z.data_as<bf16>() + static_cast<size_t>(row) * q_dim,
+                            buf_.attn_out.data_as<bf16>() + static_cast<size_t>(row) * q_dim,
+                            start_pos + row, /*dense=*/true, nullptr, 0);
+                    }
                 } else {
                     if (cache.kv_stream_enabled) {
                         Tensor stage_k, stage_v, stage_k_scale, stage_v_scale;
@@ -931,6 +1133,9 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
                                                       cache.k_scale.valid() ? &cache.k_scale : nullptr,
                                                       cache.v_scale.valid() ? &cache.v_scale : nullptr);
                     }
+                }
+                if (solo && solo_l_fa == solokv_l_fa_ - 1) {
+                    SoloKvSealRows(ctx, session, solo_l_fa, count, start_pos);
                 }
                 project_prefill(layer.o_proj, buf_.attn_out, output);
             }

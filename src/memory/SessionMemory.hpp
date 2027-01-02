@@ -223,7 +223,8 @@ inline int qwen4exp_kv_stream_select_auto_resident_tokens(
 // convolution state is device-only but every snapshot keeps a float copy.
 inline SessionMemoryReservation qwen4exp_session_memory(
     const Qwen4ExpTextConfig& config, int capacity, size_t maxSnapshots,
-    size_t kvElementBytes = 2, int kvStreamResidentTokens = 0) {
+    size_t kvElementBytes = 2, int kvStreamResidentTokens = 0,
+    size_t soloKvRowBytes = 0) {
     if (!is_exact_qwen4exp_text_spec(config)) {
         throw std::invalid_argument("Unsupported Qwen4Exp text dimensions");
     }
@@ -270,10 +271,20 @@ inline SessionMemoryReservation qwen4exp_session_memory(
     // When QSA KV streaming is active (capacity > residentTokens), VRAM holds
     // only the resident slot pool, residency maps, and compressed indexer keys,
     // while authoritative full-context KV and raw indexer_k live in pinned host USM.
-    const auto streamPlan = qwen4exp_kv_stream_plan(capacity, kvStreamResidentTokens, kvElementBytes);
-    const size_t fullHostBytes = qwen4exp_kv_bytes(config, cached, kvElementBytes).total();
-    size_t fullBytes = fullHostBytes;
-    if (streamPlan.enabled) {
+    // With SoloKV (soloKvRowBytes > 0), the per-layer K/V + scales and the KV
+    // streaming pool/maps are replaced by one per-session shared slot of
+    // capacity * soloKvRowBytes bytes; indexer/GDN/PLE stay intact.
+    Qwen4ExpKvStreamPlan streamPlan;
+    if (soloKvRowBytes == 0) {
+        streamPlan = qwen4exp_kv_stream_plan(capacity, kvStreamResidentTokens, kvElementBytes);
+    }
+    const size_t fullHostBytes = soloKvRowBytes > 0
+        ? 0
+        : qwen4exp_kv_bytes(config, cached, kvElementBytes).total();
+    size_t fullBytes = soloKvRowBytes > 0
+        ? checked_memory_product(cached, soloKvRowBytes)
+        : fullHostBytes;
+    if (soloKvRowBytes == 0 && streamPlan.enabled) {
         const size_t residentKvBytes = qwen4exp_kv_bytes(
             config, static_cast<size_t>(streamPlan.residentTokens), kvElementBytes).total();
         const size_t mapBytes = checked_memory_product(

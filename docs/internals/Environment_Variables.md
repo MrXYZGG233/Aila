@@ -458,6 +458,16 @@ Opt-in external block-parallel speculative drafter for `Qwen4Exp` (`Qwen4-35B-A3
 | `AILA_Q4E_BF16_ABSMAX` | bool | `true` | Compact static NF4 linear F32 absmax scales and Q8 `lm_head` scales to BF16 in `Qwen4ExpLoader` (~50% scale VRAM & bandwidth savings). |
 | `AILA_Q4E_GRAPH_GDN_STATE` | bool | `false` | Use device-owned GDN conv-ring state for single-token decode replay. |
 
+### SoloKV Cross-Layer Shared KV Cache (Experimental, `AILA_Q4E_SOLOKV*`)
+
+Opt-in DELOS / SoloKV integration for `Qwen4ExpBnb4Backend`: one per-session packed shared KV slot (`solokv_v2` `.safetensors`, header-driven dims/codecs, far-key scale folded at load, NeoX half-split RoPE matching Aila) replaces every full-attention layer's K/V cache while the QSA indexer keys/compressed keys and GDN/PLE state remain per-layer. `SOLOKV_DISABLE=1` forces it off even when `AILA_Q4E_SOLOKV=1`. Experimental scope: native L0 decode, MTP/DFlash 2, pipeline parallel, KV streaming/INT8 KV, and vision/MRoPE sessions are explicitly gated/rejected while SoloKV is active (eager decode path + full-row SoloKV attention only).
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| `AILA_Q4E_SOLOKV` | bool | `0` | Master opt-in switch for the SoloKV shared KV cache on Qwen4Exp. When `0` (or `SOLOKV_DISABLE=1`), the baseline per-layer KV path is untouched and no SoloKV allocations/weights are created. |
+| `AILA_Q4E_SOLOKV_CACHES` | path | `""` (auto: `<model_dir>/solokv_caches`) | Path to a `solokv_v2` `.safetensors` file, or a directory containing `solokv_<tier>.safetensors` (or exactly one `.safetensors`). When empty, `<model_dir>/solokv_caches` is auto-discovered. Invalid/missing caches fail model load with a diagnostic. |
+| `AILA_Q4E_SOLOKV_TIER` | string | `int4` (auto-discovery priority `int4`, `fp8`, `bf16`, `extreme`) | Tier name used to pick `solokv_<tier>.safetensors` from a cache directory. Header metadata (`L_fa`, `G`, `hd`, `d_rot`, `r_dim`, `d_abs`, quant codecs) is authoritative and validated against the model topology. |
+
 ### Profiling / Debug
 
 | Variable | Type | Default | Description |

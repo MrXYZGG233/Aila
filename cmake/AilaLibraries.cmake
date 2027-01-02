@@ -51,6 +51,7 @@ set(OPS_QWEN4EXP_SOURCES
     src/ops/qwen4_exp/HyperConnectionOps.cpp
     src/ops/qwen4_exp/QsaIndexerOps.cpp
     src/ops/qwen4_exp/QsaKvStreamOps.cpp
+    src/ops/qwen4_exp/SoloKvOps.cpp
     src/ops/qwen4_exp/Qwen4ExpCpuExpertOps.cpp
 )
 

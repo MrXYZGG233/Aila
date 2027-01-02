@@ -727,6 +727,9 @@ struct Dory2TextConfig {
 struct ModelSpec {
     ModelFamily family = ModelFamily::Qwen3Dense;
     std::string model_type;
+    // Directory the checkpoint was loaded from (empty for programmatic specs).
+    // Used by backends for sidecar discovery such as <model_dir>/solokv_caches.
+    std::string model_dir;
 
     // Legacy/dense path
     Qwen3Config qwen3{};

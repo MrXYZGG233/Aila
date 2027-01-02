@@ -1,4 +1,5 @@
 #include "Qwen4ExpBnb4Backend.hpp"
+#include "Qwen4ExpSoloKvConfig.hpp"
 #include "base/ResourceConfig.hpp"
 #include "Qwen4ExpL0Decode.hpp"
 #include "Qwen4ExpStateDigest.hpp"
@@ -62,7 +63,9 @@ Qwen4ExpBnb4Backend::Session::Session(
     int linearConvChannels,
     int layerBegin,
     int layerEnd,
-    std::optional<bool> kvQuantInt8)
+    std::optional<bool> kvQuantInt8,
+    bool solokvEnabled,
+    int solokvRowBytes)
     : context_(&ctx), owner_(std::move(owner)),
       session_instance_id_(instanceId),
       capacity_(capacity),
@@ -73,13 +76,24 @@ Qwen4ExpBnb4Backend::Session::Session(
     // INT8 KV is opt-in and default-off; explicit backend policy takes precedence over env.
     const aila::ExecutionPolicy fallbackPolicy =
         kvQuantInt8.has_value() ? aila::ExecutionPolicy{} : aila::ExecutionPolicy::Resolve();
-    const bool int8_kv = kvQuantInt8.has_value()
+    bool int8_kv = kvQuantInt8.has_value()
         ? *kvQuantInt8
         : (fallbackPolicy.kv_quant && fallbackPolicy.kv_quant_int8);
+    solokv_enabled_ = solokvEnabled;
+    solokv_row_bytes_ = solokvEnabled ? solokvRowBytes : 0;
+    if (solokvEnabled) {
+        if (solokvRowBytes <= 0) {
+            throw std::invalid_argument("Qwen4Exp SoloKV session requires a positive slot row size");
+        }
+        if (int8_kv) {
+            AILA_LOG_WARN("[Q4E SoloKV] INT8 KV cache option ignored (SoloKV owns the shared KV slot)");
+        }
+        int8_kv = false;
+    }
     kv_host_int8_ = int8_kv;
     if (int8_kv) {
         AILA_LOG_INFO("[Q4E KV] INT8 KV cache enabled");
-    } else if (!kvQuantInt8.has_value() && fallbackPolicy.kv_quant) {
+    } else if (!solokvEnabled && !kvQuantInt8.has_value() && fallbackPolicy.kv_quant) {
         AILA_LOG_INFO("[Q4E KV] AILA_KV_QUANT=1 format=fp8(ignored: Qwen4Exp keeps bf16 KV)");
     }
     graph_gdn_state_enabled_ = aila::env::read_flag(
@@ -94,6 +108,9 @@ Qwen4ExpBnb4Backend::Session::Session(
     }
     const int effBegin = std::clamp(layerBegin, 0, numLayers);
     const int effEnd = (layerEnd < 0) ? numLayers : std::clamp(layerEnd, effBegin, numLayers);
+    if (solokv_enabled_) {
+        solokv_slot_ = Tensor::allocate(ctx, {capacity, solokv_row_bytes_}, aila::DType::u8);
+    }
     layerCaches_.resize(static_cast<size_t>(numLayers));
     for (int i = 0; i < numLayers; ++i) {
         if (i < effBegin || i >= effEnd) continue;
@@ -114,6 +131,19 @@ Qwen4ExpBnb4Backend::Session::Session(
                     gdn_conv_heads_dev_.data_as<int>() +
                     i * ops::delta_net_conv_head_device_slots;
             }
+        } else if (solokv_enabled_) {
+            // SoloKV keeps only the per-layer QSA indexer caches; the shared
+            // packed slot (allocated above) replaces all per-layer K/V storage.
+            cache.kv_stream_enabled = false;
+            if (aila::memory::qwen4exp_tail_only_indexer_k(capacity, false)) {
+                cache.indexer_k_tail_only = true;
+                cache.indexer_k = Tensor::allocate(ctx, {8, 128}, aila::DType::bf16);
+            } else {
+                cache.indexer_k = Tensor::allocate(ctx, {capacity, 128}, aila::DType::bf16);
+            }
+            const int max_blocks = std::max(1, capacity / 4);
+            cache.indexer_compressed_k = Tensor::allocate(ctx, {max_blocks, 128}, aila::DType::bf16);
+            cache.num_compressed_blocks = 0;
         } else {
             const auto kv_dtype = int8_kv ? aila::DType::s8
                                           : aila::DType::bf16;
@@ -590,6 +620,8 @@ void Qwen4ExpBnb4Backend::Reset(Session& session) {
                 std::vector<bf16>().swap(cache.suspended_indexer_k);
             }
         }
+        session.suspended_solokv_slot_.clear();
+        session.suspended_solokv_tokens_ = 0;
         session.suspended_ple_snapshot_.conv_state.clear();
         session.ple_state_.prev_tokens = {Qwen4ExpPle::EOS_TOKEN_ID, Qwen4ExpPle::EOS_TOKEN_ID};
         session.ple_state_.conv_head = 0;
@@ -678,6 +710,18 @@ bool Qwen4ExpBnb4Backend::SuspendSession(Context& ctx, Session& session) {
     if (have_d2h) last_d2h.wait_and_throw();
 
     const int valid_toks = std::clamp(session.currentLength_, 0, session.capacity_);
+    if (session.solokv_enabled_) {
+        if (valid_toks > 0 && session.solokv_slot_.valid()) {
+            const size_t bytes = static_cast<size_t>(valid_toks) *
+                                 static_cast<size_t>(session.solokv_row_bytes_);
+            session.suspended_solokv_slot_.resize(bytes);
+            ctx.memcpy_d2h(session.suspended_solokv_slot_.data(), session.solokv_slot_.data(), bytes);
+        } else {
+            session.suspended_solokv_slot_.clear();
+        }
+        session.suspended_solokv_tokens_ = valid_toks;
+        session.solokv_slot_ = Tensor();
+    }
     for (size_t i = 0; i < layers_.size(); ++i) {
         if (!owns_layer(static_cast<int>(i))) continue;
         auto& cache = session.layerCaches_[i];
@@ -697,6 +741,31 @@ bool Qwen4ExpBnb4Backend::SuspendSession(Context& ctx, Session& session) {
                                elems * sizeof(bf16));
             } else {
                 cache.suspended_indexer_compressed_k.clear();
+            }
+            if (session.solokv_enabled_) {
+                cache.suspended_kv_tokens = valid_toks;
+                if (valid_toks > 0 && cache.indexer_k.valid()) {
+                    if (cache.indexer_k_tail_only) {
+                        const size_t elems = static_cast<size_t>(cache.indexer_k.numel());
+                        cache.suspended_indexer_k_tail.resize(elems);
+                        ctx.memcpy_d2h(cache.suspended_indexer_k_tail.data(),
+                                       cache.indexer_k.data(), elems * sizeof(bf16));
+                    } else {
+                        cache.suspended_indexer_k.resize(static_cast<size_t>(valid_toks) * 128u);
+                        ctx.memcpy_d2h(cache.suspended_indexer_k.data(), cache.indexer_k.data(),
+                                       static_cast<size_t>(valid_toks) * 128u * sizeof(bf16));
+                    }
+                } else {
+                    cache.suspended_indexer_k_tail.clear();
+                    cache.suspended_indexer_k.clear();
+                }
+                cache.indexer_k = Tensor();
+                cache.indexer_compressed_k = Tensor();
+                cache.k = Tensor();
+                cache.v = Tensor();
+                cache.k_scale = Tensor();
+                cache.v_scale = Tensor();
+                continue;
             }
             if (cache.kv_stream_enabled) {
                 if (cache.indexer_k_tail_only && cache.indexer_k.valid() && valid_toks > 0) {
@@ -851,6 +920,38 @@ void Qwen4ExpBnb4Backend::ResumeSession(Context& ctx, Session& session) {
                     session.gdn_conv_heads_dev_.data_as<int>() +
                     i * ops::delta_net_conv_head_device_slots;
             }
+        } else if (session.solokv_enabled_) {
+            const int valid_toks = cache.suspended_kv_tokens;
+            if (cache.indexer_k_tail_only) {
+                cache.indexer_k = Tensor::allocate(ctx, {8, 128}, aila::DType::bf16);
+                if (!cache.suspended_indexer_k_tail.empty()) {
+                    ctx.memcpy_h2d(cache.indexer_k.data(),
+                                   cache.suspended_indexer_k_tail.data(),
+                                   cache.suspended_indexer_k_tail.size() * sizeof(bf16));
+                } else {
+                    ctx.queue().memset(cache.indexer_k.data(), 0, cache.indexer_k.size_bytes());
+                }
+            } else {
+                cache.indexer_k = Tensor::allocate(ctx, {session.capacity_, 128}, aila::DType::bf16);
+                if (valid_toks > 0 && !cache.suspended_indexer_k.empty()) {
+                    ctx.memcpy_h2d(cache.indexer_k.data(), cache.suspended_indexer_k.data(),
+                                   cache.suspended_indexer_k.size() * sizeof(bf16));
+                }
+            }
+            cache.indexer_compressed_k = Tensor::allocate(ctx, {max_blocks, 128}, aila::DType::bf16);
+            if (!cache.suspended_indexer_compressed_k.empty()) {
+                ctx.memcpy_h2d(cache.indexer_compressed_k.data(),
+                               cache.suspended_indexer_compressed_k.data(),
+                               cache.suspended_indexer_compressed_k.size() * sizeof(bf16));
+            }
+            cache.suspended_kv_tokens = 0;
+            std::vector<bf16>().swap(cache.suspended_indexer_k_tail);
+            std::vector<bf16>().swap(cache.suspended_indexer_compressed_k);
+            std::vector<uint8_t>().swap(cache.suspended_k);
+            std::vector<uint8_t>().swap(cache.suspended_v);
+            std::vector<float>().swap(cache.suspended_k_scale);
+            std::vector<float>().swap(cache.suspended_v_scale);
+            std::vector<bf16>().swap(cache.suspended_indexer_k);
         } else {
             if (cache.kv_stream_enabled) {
                 const int slot_tokens = kv_stream_plan.residentTokens;
@@ -939,6 +1040,23 @@ void Qwen4ExpBnb4Backend::ResumeSession(Context& ctx, Session& session) {
             std::vector<float>().swap(cache.suspended_v_scale);
             std::vector<bf16>().swap(cache.suspended_indexer_k);
         }
+    }
+    if (session.solokv_enabled_) {
+        session.solokv_slot_ = Tensor::allocate(
+            ctx, {session.capacity_, session.solokv_row_bytes_}, aila::DType::u8);
+        if (session.currentLength_ > 0 && !session.suspended_solokv_slot_.empty()) {
+            const int rows = std::min(session.suspended_solokv_tokens_, session.currentLength_);
+            if (rows > 0) {
+                const size_t bytes = static_cast<size_t>(rows) *
+                                     static_cast<size_t>(session.solokv_row_bytes_);
+                if (bytes <= session.suspended_solokv_slot_.size()) {
+                    ctx.memcpy_h2d(session.solokv_slot_.data(),
+                                   session.suspended_solokv_slot_.data(), bytes);
+                }
+            }
+        }
+        std::vector<uint8_t>().swap(session.suspended_solokv_slot_);
+        session.suspended_solokv_tokens_ = 0;
     }
     if (have_h2d) last_h2d.wait_and_throw();
     PublishGdnHostHeadsToDevice(ctx, session);
@@ -1137,6 +1255,10 @@ size_t Qwen4ExpBnb4Backend::EstimateStateTransferBytes(const Session& session) c
     const size_t pleFloats = static_cast<size_t>(Qwen4ExpPleState::CONV_STATE_LEN) *
                              static_cast<size_t>(pleConvChannels);
     total = CheckedAdd(total, pleFloats * sizeof(float));
+    if (solokv_enabled_) {
+        total = CheckedAdd(total, static_cast<size_t>(valid_toks) *
+                                  static_cast<size_t>(solokv_layout_.row_bytes));
+    }
 
     const size_t elem_bytes = session.kv_host_int8_ ? 1u : sizeof(sycl::ext::oneapi::bfloat16);
     const size_t row_bytes = 256u * elem_bytes;
@@ -1155,11 +1277,13 @@ size_t Qwen4ExpBnb4Backend::EstimateStateTransferBytes(const Session& session) c
             total = CheckedAdd(total, static_cast<size_t>(compBlocks) * 128u * sizeof(sycl::ext::oneapi::bfloat16));
             const int idxRows = cache.indexer_k_tail_only ? (valid_toks % 4) : valid_toks;
             total = CheckedAdd(total, static_cast<size_t>(idxRows) * 128u * sizeof(sycl::ext::oneapi::bfloat16));
-            // K + V: each [2, valid_toks, 256]
-            total = CheckedAdd(total, 2u * 2u * static_cast<size_t>(valid_toks) * row_bytes);
-            if (session.kv_host_int8_) {
-                // K_scale + V_scale: each [2, valid_toks] f32
-                total = CheckedAdd(total, 2u * 2u * static_cast<size_t>(valid_toks) * sizeof(float));
+            if (!solokv_enabled_) {
+                // K + V: each [2, valid_toks, 256]
+                total = CheckedAdd(total, 2u * 2u * static_cast<size_t>(valid_toks) * row_bytes);
+                if (session.kv_host_int8_) {
+                    // K_scale + V_scale: each [2, valid_toks] f32
+                    total = CheckedAdd(total, 2u * 2u * static_cast<size_t>(valid_toks) * sizeof(float));
+                }
             }
         }
     }
@@ -1272,6 +1396,18 @@ size_t Qwen4ExpBnb4Backend::ExportSessionState(
     hdr.version = kPdVersion;
     hdr.flags = 0;
     hdr.reserved[2] = static_cast<uint64_t>(transferSnapshots.size());
+    if (solokv_enabled_) {
+        hdr.flags |= kPdFlagHasSoloKv;
+        hdr.reserved[1] = static_cast<uint64_t>(solokv_layout_.row_bytes) |
+            (static_cast<uint64_t>(solokv_meta_.L_fa) << 32) |
+            (static_cast<uint64_t>(solokv_meta_.G) << 48) |
+            (static_cast<uint64_t>(solokv_meta_.d_rot) << 56);
+        hdr.reserved[3] = static_cast<uint64_t>(solokv_meta_.hd) |
+            (static_cast<uint64_t>(solokv_meta_.r_dim()) << 16) |
+            (static_cast<uint64_t>(solokv_meta_.d_abs) << 32) |
+            (static_cast<uint64_t>(static_cast<int>(solokv_meta_.quant_rope)) << 48) |
+            (static_cast<uint64_t>(static_cast<int>(solokv_meta_.quant_abs)) << 52);
+    }
     hdr.num_layers = static_cast<int32_t>(layers_.size());
     hdr.current_length = valid_toks;
     hdr.kv_is_int8 = session.kv_host_int8_ ? 1 : 0;
@@ -1323,6 +1459,13 @@ size_t Qwen4ExpBnb4Backend::ExportSessionState(
     std::vector<KvExportJob> kvDevJobs;
     devCopyOps.reserve(layers_.size() * 2);
     size_t stagingBytes = 0;
+    if (solokv_enabled_) {
+        const size_t soloBytes = static_cast<size_t>(valid_toks) *
+                                 static_cast<size_t>(solokv_layout_.row_bytes);
+        uint8_t* soloOut = writer.Reserve(soloBytes);
+        devCopyOps.push_back({soloOut, session.solokv_slot_.data(), nullptr, stagingBytes, soloBytes});
+        stagingBytes += AlignUp64(soloBytes);
+    }
 
     // Pass 1: write layer headers and compute exact SHM + pinned staging layout.
     for (size_t i = 0; i < layers_.size(); ++i) {
@@ -1376,20 +1519,22 @@ size_t Qwen4ExpBnb4Backend::ExportSessionState(
                 stagingBytes += AlignUp64(bytes);
             }
 
-            const size_t kvHeadBytes = static_cast<size_t>(valid_toks) * row_bytes;
-            uint8_t* kOut = writer.Reserve(2u * kvHeadBytes);
-            uint8_t* vOut = writer.Reserve(2u * kvHeadBytes);
-            uint8_t* ksOut = session.kv_host_int8_
-                ? writer.Reserve(2u * static_cast<size_t>(valid_toks) * sizeof(float))
-                : nullptr;
-            uint8_t* vsOut = session.kv_host_int8_
-                ? writer.Reserve(2u * static_cast<size_t>(valid_toks) * sizeof(float))
-                : nullptr;
-            if (cache.kv_stream_enabled) {
-                anyKvStream = true;
-                kvStreamJobs.push_back({i, kOut, vOut, ksOut, vsOut});
-            } else {
-                kvDevJobs.push_back({i, kOut, vOut, ksOut, vsOut});
+            if (!solokv_enabled_) {
+                const size_t kvHeadBytes = static_cast<size_t>(valid_toks) * row_bytes;
+                uint8_t* kOut = writer.Reserve(2u * kvHeadBytes);
+                uint8_t* vOut = writer.Reserve(2u * kvHeadBytes);
+                uint8_t* ksOut = session.kv_host_int8_
+                    ? writer.Reserve(2u * static_cast<size_t>(valid_toks) * sizeof(float))
+                    : nullptr;
+                uint8_t* vsOut = session.kv_host_int8_
+                    ? writer.Reserve(2u * static_cast<size_t>(valid_toks) * sizeof(float))
+                    : nullptr;
+                if (cache.kv_stream_enabled) {
+                    anyKvStream = true;
+                    kvStreamJobs.push_back({i, kOut, vOut, ksOut, vsOut});
+                } else {
+                    kvDevJobs.push_back({i, kOut, vOut, ksOut, vsOut});
+                }
             }
         }
     }
@@ -1704,6 +1849,31 @@ void Qwen4ExpBnb4Backend::ImportSessionState(
     if ((hdr.kv_is_int8 != 0) != session.kv_host_int8_) {
         throw std::runtime_error("PD state import: KV dtype mismatch between Prefill and Decode workers");
     }
+    const bool srcSolo = (hdr.flags & kPdFlagHasSoloKv) != 0;
+    if (srcSolo != solokv_enabled_) {
+        throw std::runtime_error("PD state import: SoloKV shared-KV mode mismatch between source and destination");
+    }
+    if (srcSolo) {
+        const uint64_t r1 = hdr.reserved[1];
+        const uint64_t r3 = hdr.reserved[3];
+        const uint64_t srcRowBytes = r1 & 0xFFFFFFFFull;
+        const int srcLfa = static_cast<int>((r1 >> 32) & 0xFFFFull);
+        const int srcG = static_cast<int>((r1 >> 48) & 0xFFull);
+        const int srcDrot = static_cast<int>((r1 >> 56) & 0xFFull);
+        const int srcHd = static_cast<int>(r3 & 0xFFFFull);
+        const int srcRdim = static_cast<int>((r3 >> 16) & 0xFFFFull);
+        const int srcDabs = static_cast<int>((r3 >> 32) & 0xFFFFull);
+        const int srcQr = static_cast<int>((r3 >> 48) & 0xFull);
+        const int srcQa = static_cast<int>((r3 >> 52) & 0xFull);
+        if (srcRowBytes != static_cast<uint64_t>(solokv_layout_.row_bytes) ||
+            srcLfa != solokv_meta_.L_fa || srcG != solokv_meta_.G ||
+            srcDrot != solokv_meta_.d_rot || srcHd != solokv_meta_.hd ||
+            srcRdim != solokv_meta_.r_dim() || srcDabs != solokv_meta_.d_abs ||
+            srcQr != static_cast<int>(solokv_meta_.quant_rope) ||
+            srcQa != static_cast<int>(solokv_meta_.quant_abs)) {
+            throw std::runtime_error("PD state import: SoloKV cache layout mismatch between source and destination");
+        }
+    }
 
     // Invalidate transient decode/L0 plans and vision overrides before overwriting state.
     for (auto& ways : session.l0_decode_plans_) { for (auto& p : ways) p.reset(); }
@@ -1738,6 +1908,12 @@ void Qwen4ExpBnb4Backend::ImportSessionState(
     reader.Read(pleSnap.conv_state.data(), pleFloats * sizeof(float));
     if (pleHdr.has_conv_state == 0) {
         std::fill(pleSnap.conv_state.begin(), pleSnap.conv_state.end(), 0.0f);
+    }
+    const uint8_t* soloIn = nullptr;
+    size_t soloBytes = 0;
+    if (srcSolo) {
+        soloBytes = static_cast<size_t>(valid_toks) * static_cast<size_t>(solokv_layout_.row_bytes);
+        soloIn = reader.Consume(soloBytes);
     }
 
     session.EnsureKvHostCapacity(ctx, valid_toks);
@@ -1779,6 +1955,10 @@ void Qwen4ExpBnb4Backend::ImportSessionState(
     std::vector<TailSaveJob> tailSaveJobs;
     devOps.reserve(layers_.size() * 2);
     size_t stagingBytes = 0;
+    if (srcSolo) {
+        devOps.push_back({soloIn, session.solokv_slot_.data(), stagingBytes, soloBytes});
+        stagingBytes += AlignUp64(soloBytes);
+    }
 
     // Pass 1: parse & validate all 40 layer headers, compute staging offsets.
     for (size_t i = 0; i < layers_.size(); ++i) {
@@ -1866,20 +2046,22 @@ void Qwen4ExpBnb4Backend::ImportSessionState(
                 }
             }
 
-            const size_t kvHeadBytes = static_cast<size_t>(valid_toks) * row_bytes;
-            const uint8_t* kIn = reader.Consume(2u * kvHeadBytes);
-            const uint8_t* vIn = reader.Consume(2u * kvHeadBytes);
-            const uint8_t* ksIn = session.kv_host_int8_
-                ? reader.Consume(2u * static_cast<size_t>(valid_toks) * sizeof(float))
-                : nullptr;
-            const uint8_t* vsIn = session.kv_host_int8_
-                ? reader.Consume(2u * static_cast<size_t>(valid_toks) * sizeof(float))
-                : nullptr;
-            if (cache.kv_stream_enabled) {
-                anyKvStream = true;
-                kvStreamJobs.push_back({i, kIn, vIn, ksIn, vsIn});
-            } else {
-                kvDevJobs.push_back({i, kIn, vIn, ksIn, vsIn});
+            if (!session.solokv_enabled_) {
+                const size_t kvHeadBytes = static_cast<size_t>(valid_toks) * row_bytes;
+                const uint8_t* kIn = reader.Consume(2u * kvHeadBytes);
+                const uint8_t* vIn = reader.Consume(2u * kvHeadBytes);
+                const uint8_t* ksIn = session.kv_host_int8_
+                    ? reader.Consume(2u * static_cast<size_t>(valid_toks) * sizeof(float))
+                    : nullptr;
+                const uint8_t* vsIn = session.kv_host_int8_
+                    ? reader.Consume(2u * static_cast<size_t>(valid_toks) * sizeof(float))
+                    : nullptr;
+                if (cache.kv_stream_enabled) {
+                    anyKvStream = true;
+                    kvStreamJobs.push_back({i, kIn, vIn, ksIn, vsIn});
+                } else {
+                    kvDevJobs.push_back({i, kIn, vIn, ksIn, vsIn});
+                }
             }
         }
     }
@@ -2219,8 +2401,10 @@ aila::memory::KvSlotBinding Qwen4ExpBnb4Backend::MakeSessionSlotBinding(const Se
             if (!b.device_ptrs[1]) b.device_ptrs[1] = c.linear_state.data();
         } else {
             if (!b.device_ptrs[2]) {
-                b.device_ptrs[2] = c.k.data();
-                b.device_ptrs[3] = c.v.data();
+                b.device_ptrs[2] = solokv_enabled_
+                    ? static_cast<const void*>(session.solokv_slot_.data())
+                    : c.k.data();
+                b.device_ptrs[3] = solokv_enabled_ ? nullptr : c.v.data();
                 b.device_ptrs[4] = c.indexer_k.data();
                 b.device_ptrs[5] = c.indexer_compressed_k.data();
                 b.device_ptrs[6] = c.kv_stream_enabled ? c.kv_stream_map.page_table.data() : nullptr;
@@ -2275,7 +2459,8 @@ std::unique_ptr<Qwen4ExpBnb4Backend::Session> Qwen4ExpBnb4Backend::CreateSession
         new Session(ctx, max_seq_len_, sessionOwner_, maxSnapshots, instanceId,
                     resolved_kv_resident_tokens_,
                     cfg_.num_hidden_layers, linear_kv_heads_, linear_qkv_dim_,
-                    stage_layer_begin(), stage_layer_end(), KvQuantInt8()));
+                    stage_layer_begin(), stage_layer_end(), KvQuantInt8(),
+                    solokv_enabled_, solokv_enabled_ ? solokv_layout_.row_bytes : 0));
     session->slot_handle_ = handle;
     session->slot_manager_ = slot_manager_;
     slot_guard.handle = {};
@@ -2309,6 +2494,10 @@ std::unique_ptr<Qwen4ExpBnb4Backend::Session> Qwen4ExpBnb4Backend::CreateSession
         if (!cache.kv_stream_enabled || cache.indexer_k_tail_only) {
             cacheBytes = aila::memory::checked_memory_sum(cacheBytes, cache.indexer_k.size_bytes());
         }
+    }
+    if (session->solokv_slot_.valid()) {
+        cacheBytes = aila::memory::checked_memory_sum(
+            cacheBytes, session->solokv_slot_.size_bytes());
     }
     if (stage_cfg_.is_first_stage()) {
         cacheBytes = aila::memory::checked_memory_sum(
@@ -2405,6 +2594,9 @@ void Qwen4ExpBnb4Backend::SetEmbeddingOverrides(
         ClearEmbeddingOverrides(session);
         return;
     }
+    if (solokv_enabled_) {
+        throw std::invalid_argument("Qwen4Exp SoloKV does not support vision embedding overrides");
+    }
     if (!session.embeddingOverrideValues_.empty()) {
         session.context_->synchronize();
     }
@@ -2435,6 +2627,9 @@ void Qwen4ExpBnb4Backend::SetMropePositions(
         pos_t.size() != pos_h.size() || pos_t.size() != pos_w.size()) {
         ClearMropePositions(session);
         return;
+    }
+    if (solokv_enabled_) {
+        throw std::invalid_argument("Qwen4Exp SoloKV does not support MRoPE positions");
     }
     Tensor newT = Tensor::allocate(ctx, {static_cast<int64_t>(pos_t.size())}, aila::DType::s32);
     Tensor newH = Tensor::allocate(ctx, {static_cast<int64_t>(pos_h.size())}, aila::DType::s32);
@@ -2543,9 +2738,22 @@ bool Qwen4ExpBnb4Backend::ValidateAndEstimateSessionMemory(
         return false;
     }
     maxSeqLen = std::min(maxSeqLen, config.max_position_embeddings);
+    aila::solokv::ExpectedTopology expected;
+    expected.L_fa = config.num_hidden_layers / 4;
+    expected.G = config.num_key_value_heads;
+    expected.hd = config.head_dim;
+    expected.d_rot = 64;
+    aila::solokv::ResolvedCacheConfig soloCfg;
+    std::string soloErr;
+    if (!aila::solokv::ResolveSoloKvCacheFromEnv(spec.model_dir, expected, soloCfg, soloErr)) {
+        if (errorMessage) *errorMessage = soloErr;
+        return false;
+    }
+    const size_t soloRowBytes = soloCfg.enabled
+        ? static_cast<size_t>(soloCfg.layout.row_bytes) : 0;
     const size_t kvElementBytes = useInt8Kv ? size_t{1} : sizeof(bf16);
     outReservation = aila::memory::qwen4exp_session_memory(
-        config, maxSeqLen, maxRecurrentSnapshots, kvElementBytes);
+        config, maxSeqLen, maxRecurrentSnapshots, kvElementBytes, 0, soloRowBytes);
     outVocabSize = config.vocab_size;
     return true;
 }
@@ -2554,9 +2762,11 @@ void Qwen4ExpBnb4Backend::UpdatePostLoadSessionMemory(
     const ModelSpec& spec, int maxSeqLen, size_t maxRecurrentSnapshots,
     bool useInt8Kv, aila::memory::SessionMemoryReservation& ioReservation) const {
     const size_t kvElementBytes = useInt8Kv ? size_t{1} : sizeof(bf16);
+    const size_t soloRowBytes = solokv_enabled_
+        ? static_cast<size_t>(solokv_layout_.row_bytes) : 0;
     ioReservation = aila::memory::qwen4exp_session_memory(
         spec.qwen4exp_text, maxSeqLen, maxRecurrentSnapshots,
-        kvElementBytes, ResolvedKvResidentTokens());
+        kvElementBytes, ResolvedKvResidentTokens(), soloRowBytes);
 }
 
 void Qwen4ExpBnb4Backend::LogSessionBoundary(

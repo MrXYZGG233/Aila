@@ -680,6 +680,115 @@ Weights LoadWeights(const std::string& path, const LoadOptions& opts) {
     return LoadWeightsFromMemory(bytes, opts);
 }
 
+bool InspectWeightsFile(const std::string& path, const ExpectedTopology* expected,
+                        Metadata& out, std::string& err) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) {
+        err = "solokv: cannot open '" + path + "'";
+        return false;
+    }
+    ifs.seekg(0, std::ios::end);
+    const std::streamoff raw_size = ifs.tellg();
+    if (raw_size < 8) {
+        err = "solokv: file smaller than the safetensors header length";
+        return false;
+    }
+    const uint64_t file_size = static_cast<uint64_t>(raw_size);
+    ifs.seekg(0, std::ios::beg);
+    uint8_t len_bytes[8] = {};
+    ifs.read(reinterpret_cast<char*>(len_bytes), 8);
+    if (!ifs) {
+        err = "solokv: cannot read safetensors header length";
+        return false;
+    }
+    uint64_t header_len = 0;
+    for (int i = 0; i < 8; ++i) header_len |= static_cast<uint64_t>(len_bytes[i]) << (8 * i);
+    if (header_len == 0 || header_len > 64ull * 1024ull * 1024ull || header_len > file_size - 8) {
+        err = "solokv: invalid safetensors header length " + std::to_string(header_len);
+        return false;
+    }
+    std::string hdr(static_cast<size_t>(header_len), '\0');
+    ifs.read(hdr.data(), static_cast<std::streamsize>(header_len));
+    if (!ifs) {
+        err = "solokv: truncated safetensors header";
+        return false;
+    }
+    FileHeader header;
+    if (!ParseHeaderJson(hdr, header, err)) return false;
+    header.data_base = 8 + header_len;
+    if (!MetadataFromMap(header.metadata, out, err)) return false;
+    if (!ValidateMetadata(out, expected, err)) return false;
+
+    const uint64_t avail = file_size - header.data_base;
+    auto check_tensor = [&](const char* name, const std::vector<int64_t>& shape,
+                            bool allow_bf16, bool allow_f32, bool require_f32) -> bool {
+        const auto it = header.tensors.find(name);
+        if (it == header.tensors.end()) {
+            err = std::string("solokv: missing tensor '") + name + "'";
+            return false;
+        }
+        const TensorEntry& e = it->second;
+        const bool is_bf16 = e.dtype == "BF16";
+        const bool is_f32 = e.dtype == "F32";
+        if (require_f32 && !is_f32) {
+            err = std::string("solokv: tensor '") + name + "' must be F32";
+            return false;
+        }
+        if (!((is_bf16 && allow_bf16) || (is_f32 && allow_f32))) {
+            err = std::string("solokv: unsupported dtype '") + e.dtype + "' for '" + name + "'";
+            return false;
+        }
+        if (e.shape != shape) {
+            err = std::string("solokv: shape mismatch for '") + name + "'";
+            return false;
+        }
+        size_t elems = 1;
+        for (const int64_t d : shape) elems *= static_cast<size_t>(d);
+        const size_t elem_bytes = is_bf16 ? 2 : 4;
+        if (e.off1 < e.off0 || e.off1 - e.off0 != elems * elem_bytes) {
+            err = std::string("solokv: byte size mismatch for '") + name + "'";
+            return false;
+        }
+        if (e.off1 > avail) {
+            err = std::string("solokv: data range for '") + name + "' exceeds the file";
+            return false;
+        }
+        return true;
+    };
+    const int L = out.L_fa, G = out.G, hd = out.hd, d_rot = out.d_rot, d_nope = out.d_nope();
+    const int r = out.r_dim(), d_abs = out.d_abs;
+    if (!check_tensor("E_k_rope", {L, r, static_cast<int64_t>(G) * d_rot}, true, true, false)) return false;
+    if (!check_tensor("D_k_rope", {L, static_cast<int64_t>(G) * d_rot, r}, true, true, false)) return false;
+    if (d_nope > 0) {
+        if (!check_tensor("E_k_nope", {L, d_abs, static_cast<int64_t>(G) * d_nope}, true, true, false)) return false;
+        if (!check_tensor("D_k_nope", {L, static_cast<int64_t>(G) * d_nope, d_abs}, true, true, false)) return false;
+    }
+    if (!check_tensor("E_v", {L, d_abs, static_cast<int64_t>(G) * hd}, true, true, false)) return false;
+    if (!check_tensor("D_v", {L, static_cast<int64_t>(G) * hd, d_abs}, true, true, false)) return false;
+    if (!check_tensor("far_k_log_scale", {L, G}, false, true, true)) return false;
+    return true;
+}
+
+bool ValidateWeightsFinite(const Weights& w, std::string& err) {
+    auto check = [&](const char* name, const std::vector<float>& v) -> bool {
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (!std::isfinite(v[i])) {
+                err = std::string("solokv: non-finite value in '") + name + "' at index " +
+                      std::to_string(i);
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!check("E_k_rope", w.e_k_rope) || !check("D_k_rope", w.d_k_rope) ||
+        !check("E_k_nope", w.e_k_nope) || !check("D_k_nope", w.d_k_nope) ||
+        !check("E_v", w.e_v) || !check("D_v", w.d_v) ||
+        !check("far_k_log_scale", w.far_k_log_scale)) {
+        return false;
+    }
+    return true;
+}
+
 // =============================================================================
 // Slot quantization codecs.
 // =============================================================================

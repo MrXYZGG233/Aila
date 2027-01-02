@@ -1239,6 +1239,7 @@ void parse_mistral_large5(simdjson::dom::element root, ModelSpec& spec) {
 bool load_from_dir(const std::string& model_dir,
                    ModelSpec& spec,
                    std::string* error_message) {
+    spec.model_dir = model_dir;
     std::string path = model_dir + "/config.json";
     std::string text = read_text_file(path);
     if (text.empty()) {

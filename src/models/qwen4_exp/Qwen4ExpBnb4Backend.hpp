@@ -11,6 +11,8 @@
 #include "ops/moe/MoeExpertXmx.hpp"
 #include "ops/Ops.hpp"
 #include "ops/qwen4_exp/QsaKvStreamOps.hpp"
+#include "ops/qwen4_exp/SoloKvOps.hpp"
+#include "models/qwen4_exp/Qwen4ExpSoloKv.hpp"
 #include "core/Tensor.hpp"
 #include "core/InterGpuTransport.hpp"
 #include "core/pipeline/StageChannel.hpp"
@@ -378,7 +380,9 @@ public:
                 int linearConvChannels = 10240,
                 int layerBegin = 0,
                 int layerEnd = -1,
-                std::optional<bool> kvQuantInt8 = std::nullopt);
+                std::optional<bool> kvQuantInt8 = std::nullopt,
+                bool solokvEnabled = false,
+                int solokvRowBytes = 0);
 
         Context* context_ = nullptr;
         std::shared_ptr<const SessionOwner> owner_;
@@ -400,6 +404,14 @@ public:
         int consecutive_no_miss_layers_ = 0;
 
         std::vector<Qwen4ExpLayerCache> layerCaches_;
+        // SoloKV opt-in: one shared packed-slot tensor [capacity, row_bytes] uint8
+        // replaces all per-layer full-attention K/V (+ INT8 scales). Rows are
+        // position-addressed; rejected speculative suffixes need no explicit clear.
+        bool solokv_enabled_ = false;
+        int solokv_row_bytes_ = 0;
+        Tensor solokv_slot_;
+        std::vector<uint8_t> suspended_solokv_slot_;
+        int suspended_solokv_tokens_ = 0;
         Qwen4ExpPleState ple_state_;
         Qwen4ExpPleSnapshot suspended_ple_snapshot_;
         std::vector<StateSnapshot> snapshots_;
@@ -742,6 +754,7 @@ public:
     void ResumeSession(Context& ctx, Session& session);
     static constexpr uint32_t kPdFlagHasMtpDraft     = 1u << 0;
     static constexpr uint32_t kPdFlagHasDFlash2Draft = 1u << 1;
+    static constexpr uint32_t kPdFlagHasSoloKv       = 1u << 2;
 
     static void PatchExportedStateHeaderStatic(void* dst, size_t totalBytes, uint32_t extraFlags, uint64_t draftBytes);
     Session& DefaultSessionForSpeculative(Context& ctx) { return DefaultSession(ctx); }
@@ -967,6 +980,16 @@ private:
     // two independent 4096-row attention windows inside one layer pass.
     void RunAttentionWindowAt(Context& ctx, Session& session, int layer, int count,
         int startPos, int row_offset, bool allowQ8 = false);
+    // SoloKV helpers (Qwen4ExpPrefill.cpp). l_fa is the full-attention ordinal.
+    void SoloKvEncodeRows(Context& ctx, int l_fa, const bf16* k_pre, const bf16* v_raw,
+                          int row_stride, int rows, int start_pos);
+    void SoloKvSealRows(Context& ctx, Session& session, int l_fa,
+                        int rows, int start_pos);
+    void SoloKvStoreCurrentKV(Context& ctx, const bf16* k_rot, const bf16* v_raw,
+                              int row_stride, int rows, int start_pos);
+    void SoloKvAttendRow(Context& ctx, const Session& session, int l_fa,
+                         const bf16* q_row, const bf16* z_row, bf16* out_row,
+                         int abs_pos, bool dense, const int* active_tokens, int num_active);
     void PrepareKvStagingBuffers(Context& ctx, int stageLen, bool int8Kv,
         bool sparsePrefill, Tensor& stageK, Tensor& stageV,
         Tensor& stageKScale, Tensor& stageVScale);
@@ -1044,6 +1067,25 @@ private:
 
     ModelSpec spec_;
     Qwen4ExpTextConfig cfg_;
+    // Opt-in SoloKV / DELOS shared cross-layer KV cache state.
+    bool solokv_enabled_ = false;
+    std::string solokv_path_;
+    aila::solokv::Metadata solokv_meta_;
+    aila::solokv::SlotLayout solokv_layout_;
+    ops::SoloKvDeviceWeights solokv_weights_;
+    int solokv_l_fa_ = 0;
+    int solokv_window_start_ = 0;
+    int solokv_window_rows_ = 0;
+    Tensor solokv_stage_rope_; // [row_cap, r_dim] f32
+    Tensor solokv_stage_abs_;  // [row_cap, d_abs] f32
+    Tensor solokv_cur_k_;      // [row_cap, G*hd] bf16 post-RoPE K of the current window
+    Tensor solokv_cur_v_;      // [row_cap, G*hd] bf16 raw V of the current window
+    // Head-major current-window exact K/V ([G, row_cap, hd]) used to keep the
+    // baseline QSA prefill kernels on cold (window_start == 0) sparse prompts.
+    Tensor solokv_exact_k_;
+    Tensor solokv_exact_v_;
+    Tensor solokv_rope_scores_; // [H, max_sparse_tokens] f32
+    bool SoloKvEnabled() const noexcept { return solokv_enabled_; }
     bool is_mlx_ = false;
     bool is_ct_int4_ = false;
     bool expert_is_mlx4_ = false;

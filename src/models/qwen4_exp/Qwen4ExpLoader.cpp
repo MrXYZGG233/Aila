@@ -1,4 +1,5 @@
 #include "Qwen4ExpBnb4Backend.hpp"
+#include "Qwen4ExpSoloKvConfig.hpp"
 #include "core/pipeline/ParallelStageLoad.hpp"
 #include "lora/LoraApplier.hpp"
 #include "base/ResourceConfig.hpp"
@@ -411,6 +412,97 @@ bool Qwen4ExpBnb4Backend::load(
     is_ct_int4_ = spec.is_ct_pack_int4();
     expert_is_awq_g128_ = is_ct_int4_;
     expert_is_mlx4_ = is_mlx_ || is_ct_int4_;
+    // Opt-in SoloKV (DELOS) shared cross-layer KV cache: resolve the cache from
+    // <model_dir>/solokv_caches or AILA_Q4E_SOLOKV_CACHES, validate the header
+    // against the model topology, and upload BF16 projection weights once.
+    solokv_enabled_ = false;
+    solokv_l_fa_ = 0;
+    solokv_weights_ = ops::SoloKvDeviceWeights();
+    {
+        aila::solokv::ExpectedTopology expected;
+        expected.L_fa = cfg_.num_hidden_layers / 4;
+        expected.G = cfg_.num_key_value_heads;
+        expected.hd = cfg_.head_dim;
+        expected.d_rot = 64;
+        aila::solokv::ResolvedCacheConfig skc;
+        std::string sk_err;
+        if (!aila::solokv::ResolveSoloKvCacheFromEnv(spec.model_dir, expected, skc, sk_err)) {
+            if (error_message) *error_message = sk_err;
+            return false;
+        }
+        if (skc.enabled) {
+            try {
+                if (stage_cfg_.is_pipeline()) {
+                    if (error_message) {
+                        *error_message = "SoloKV does not support pipeline parallel execution yet";
+                    }
+                    return false;
+                }
+                if (aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false) ||
+                    aila::env::read_flag("AILA_Q4E_SERVER_MTP", false) ||
+                    !aila::env::read_string("AILA_DFLASH2_MODEL", "").empty()) {
+                    if (error_message) {
+                        *error_message = "SoloKV does not support MTP/DFlash2 speculative decoding yet (disable MTP/DFlash2)";
+                    }
+                    return false;
+                }
+                if (aila::env::read_int_raw("AILA_ATTN_DECODE_WINDOW", 0) > 0 ||
+                    aila::env::read_int_raw("AILA_ATTN_DECODE_SINK", 0) > 0) {
+                    if (error_message) {
+                        *error_message = "SoloKV does not support AILA_ATTN_DECODE_WINDOW/SINK";
+                    }
+                    return false;
+                }
+                if (aila::env::read_flag("AILA_Q4E_KV_STREAM", false)) {
+                    AILA_LOG_WARN("[Q4E SoloKV] AILA_Q4E_KV_STREAM ignored (SoloKV owns the shared KV slot)");
+                }
+                const aila::solokv::Weights host = aila::solokv::LoadWeights(skc.path, {});
+                std::string finite_err;
+                if (!aila::solokv::ValidateWeightsFinite(host, finite_err)) {
+                    if (error_message) *error_message = finite_err;
+                    return false;
+                }
+                ops::SoloKvParams sp;
+                sp.l_fa = host.meta.L_fa;
+                sp.G = host.meta.G;
+                sp.hd = host.meta.hd;
+                sp.d_rot = host.meta.d_rot;
+                sp.d_nope = host.meta.d_nope();
+                sp.r_dim = host.meta.r_dim();
+                sp.d_abs = host.meta.d_abs;
+                sp.row_bytes = skc.layout.row_bytes;
+                sp.quant_rope = static_cast<int>(host.meta.quant_rope);
+                sp.quant_abs = static_cast<int>(host.meta.quant_abs);
+                sp.off_cr = skc.layout.off_cr;
+                sp.off_ca = skc.layout.off_ca;
+                sp.off_crs = skc.layout.off_crs;
+                sp.off_cas = skc.layout.off_cas;
+                ops::SoloKvHostWeights hw;
+                hw.e_k_rope = host.e_k_rope;
+                hw.d_k_rope = host.d_k_rope;
+                hw.e_k_nope = host.e_k_nope;
+                hw.d_k_nope = host.d_k_nope;
+                hw.e_v = host.e_v;
+                hw.d_v = host.d_v;
+                ops::InitSoloKvDeviceWeights(ctx, sp, hw, solokv_weights_);
+                solokv_meta_ = host.meta;
+                solokv_layout_ = skc.layout;
+                solokv_path_ = skc.path;
+                solokv_l_fa_ = host.meta.L_fa;
+                solokv_enabled_ = true;
+                AILA_LOG_INFO(
+                    "[Q4E SoloKV] enabled tier=%s model_id=%s path=%s L_fa=%d G=%d hd=%d d_rot=%d "
+                    "d_nope=%d r_dim=%d d_abs=%d slot=%d row_bytes=%d quant_rope=%d quant_abs=%d",
+                    solokv_meta_.tier.c_str(), solokv_meta_.model_id.c_str(), solokv_path_.c_str(),
+                    solokv_meta_.L_fa, solokv_meta_.G, solokv_meta_.hd, solokv_meta_.d_rot,
+                    solokv_meta_.d_nope(), solokv_meta_.r_dim(), solokv_meta_.d_abs,
+                    solokv_meta_.d_slot, solokv_layout_.row_bytes, sp.quant_rope, sp.quant_abs);
+            } catch (const std::exception& ex) {
+                if (error_message) *error_message = std::string("SoloKV: ") + ex.what();
+                return false;
+            }
+        }
+    }
     bool is_oq4e_layout = false;
     if (weights.has_host("model.embed_tokens.weight") ||
         weights.has_host("model.layers.0.mlp.gate.weight") ||
@@ -1758,9 +1850,18 @@ bool Qwen4ExpBnb4Backend::load(
             : static_cast<size_t>(max_seq_len_);
         const auto kv_layout = aila::memory::qwen4exp_kv_bytes(
             cfg_, device_kv_cap, kv_element_bytes);
-        const size_t kv_bytes = (kv_layout.kv / total_full_layers) * full_layers;
-        const size_t kv_scale_bytes = (kv_layout.scales / total_full_layers) * full_layers;
-        const size_t kv_stream_map_bytes = kv_stream_plan.enabled
+        const size_t solo_slot_bytes = solokv_enabled_
+            ? aila::memory::checked_memory_product(
+                static_cast<size_t>(max_seq_len_),
+                static_cast<size_t>(solokv_layout_.row_bytes))
+            : 0;
+        const size_t kv_bytes = solokv_enabled_
+            ? solo_slot_bytes
+            : (kv_layout.kv / total_full_layers) * full_layers;
+        const size_t kv_scale_bytes = solokv_enabled_
+            ? 0
+            : (kv_layout.scales / total_full_layers) * full_layers;
+        const size_t kv_stream_map_bytes = (kv_stream_plan.enabled && !solokv_enabled_)
             ? full_layers * aila::memory::qwen4exp_kv_stream_map_bytes_per_layer(
                 kv_stream_plan.blockCount, kv_stream_plan.slotCount)
             : 0;
@@ -1891,11 +1992,20 @@ bool Qwen4ExpBnb4Backend::load(
         const int ws_decode_tiles = ws_has_qsa
             ? std::max(68, (ws_decode_scores_cap + 127) / 128)
             : ((max_seq_len_ + 127) / 128);
+        const size_t ws_solokv_bytes = solokv_enabled_
+            ? (size_t(prefill_chunk_cap) *
+                   (size_t(solokv_meta_.r_dim()) * sizeof(float) +
+                    size_t(solokv_meta_.d_abs) * sizeof(float) +
+                    2u * size_t(full_kv_dim_) * sizeof(bf16) +
+                    2u * size_t(full_kv_heads_) * size_t(full_head_dim_) * sizeof(bf16)) +
+               size_t(full_q_heads_) * 2052u * sizeof(float) + (size_t(1) << 20))
+            : 0u;
         const size_t ws_persistent_bufs =
             size_t(prefill_chunk_cap) * (static_cast<size_t>(hc_hidden) + 2u * size_t(hidden_size_)) * sizeof(bf16) +
             size_t(ws_attn_cap) * size_t(full_q_dim_) * sizeof(bf16) +
             size_t(full_q_heads_) * size_t(ws_decode_scores_cap) * sizeof(float) +
             size_t(full_q_heads_) * size_t(ws_decode_tiles) * size_t(full_head_dim_ == 256 ? 272 : 144) * sizeof(float) +
+            ws_solokv_bytes +
             ws_xmx_scratch_bytes + ws_linear_scratch_bytes + ws_ple_staging_bytes +
             (static_cast<size_t>(160) << 20); // qsa_tile_* + indexer_* + expert_*_dev + L0 runtime headroom (Aurex native XMX eliminated oneDNN JIT scratch)
         size_t workspace_reserve = ws_phase_peak + ws_persistent_bufs;
@@ -2135,7 +2245,7 @@ bool Qwen4ExpBnb4Backend::load(
     }
     load_mark("weights+embedding prep (before adaptive allocate)");
     if (!adaptive_cache_.Allocate(ctx,cache_cfg,error_message)) return false;
-    if (kv_stream_plan.enabled && auto_vram_ceiling > 0 &&
+    if (kv_stream_plan.enabled && auto_vram_ceiling > 0 && !solokv_enabled_ &&
         aila::env::read_string("AILA_Q4E_KV_RESIDENT_TOKENS", "").empty()) {
         size_t stage_full = 0;
         for (int l = stage_l_begin; l < stage_l_end; ++l) {
@@ -2755,6 +2865,23 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
 
     if (!buf_.logits.valid()) {
         buf_.logits = Tensor::allocate(ctx, {1, cfg_.vocab_size}, aila::DType::bf16);
+    }
+    if (solokv_enabled_) {
+        const int r_dim = solokv_meta_.r_dim();
+        const int d_abs = solokv_meta_.d_abs;
+        solokv_stage_rope_ = Tensor::allocate(ctx, {cap, r_dim}, aila::DType::f32);
+        solokv_stage_abs_ = Tensor::allocate(ctx, {cap, d_abs}, aila::DType::f32);
+        solokv_cur_k_ = Tensor::allocate(ctx, {cap, full_kv_dim_}, aila::DType::bf16);
+        solokv_cur_v_ = Tensor::allocate(ctx, {cap, full_kv_dim_}, aila::DType::bf16);
+        solokv_exact_k_ = Tensor::allocate(ctx, {full_kv_heads_, cap, full_head_dim_}, aila::DType::bf16);
+        solokv_exact_v_ = Tensor::allocate(ctx, {full_kv_heads_, cap, full_head_dim_}, aila::DType::bf16);
+        if (!solokv_rope_scores_.valid()) {
+            const int ratio = cfg_.indexer_compress_ratio > 0 ? cfg_.indexer_compress_ratio : 4;
+            const int block_topk = (cfg_.indexer_budget > 0 ? cfg_.indexer_budget : 2048) / ratio;
+            const int max_sparse_tokens = std::max(1, block_topk * ratio + ratio);
+            solokv_rope_scores_ = Tensor::allocate(
+                ctx, {full_q_heads_, max_sparse_tokens}, aila::DType::f32);
+        }
     }
 
     runtime_seq_capacity_ = cap;

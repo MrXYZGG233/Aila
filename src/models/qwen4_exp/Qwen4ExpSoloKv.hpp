@@ -150,6 +150,17 @@ void PermuteRopeToInterleaved(Weights& w);
 Weights LoadWeights(const std::string& path, const LoadOptions& opts = {});
 Weights LoadWeightsFromMemory(const std::vector<uint8_t>& bytes, const LoadOptions& opts = {});
 
+// Reads only the safetensors header and tensor table (not the tensor payloads),
+// validates metadata against the optional expected topology, and verifies that the
+// required tensors are present with the expected dtypes/shapes and in-bounds byte
+// ranges. Useful for early fail-fast checks before allocating a session.
+bool InspectWeightsFile(const std::string& path, const ExpectedTopology* expected,
+                        Metadata& out, std::string& err);
+
+// Verifies every loaded projection value is finite (no NaN/Inf). Returns false and
+// names the offending tensor on the first non-finite value.
+bool ValidateWeightsFinite(const Weights& w, std::string& err);
+
 // =============================================================================
 // Slot quantization codecs (SoloKV Strategy 1). Width D must be a multiple of 64.
 // =============================================================================

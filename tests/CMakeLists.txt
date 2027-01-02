@@ -502,6 +502,16 @@ aila_add_gpu_test(AilaQwen4ExpKernelTests
     TIMEOUT 300
 )
 
+aila_add_gpu_test(AilaQwen4ExpSoloKvKernelTests
+    SOURCES "${AILA_REPO_ROOT}/tests/ops/Qwen4ExpSoloKvKernelTests.cpp"
+            "${AILA_REPO_ROOT}/src/models/qwen4_exp/Qwen4ExpSoloKv.cpp"
+    DEFINES AILA_STATIC_LIB
+    INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src"
+    LIBS AilaOpsQwen4Exp
+    LABELS "gpu;ops;qwen4_exp"
+    TIMEOUT 180
+)
+
 aila_add_gpu_test(AilaGdnChunkTests
     SOURCES "${AILA_REPO_ROOT}/tests/ops/GdnChunkTests.cpp"
     DEFINES AILA_STATIC_LIB
