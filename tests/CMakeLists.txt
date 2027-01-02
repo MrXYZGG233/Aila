@@ -115,6 +115,16 @@ aila_add_host_test(AilaQwen4ExpPromptLookupTests
     TIMEOUT 30
 )
 
+# Pure-host SoloKV foundation: compiles Qwen4ExpSoloKv.cpp directly (no library
+# linkage); the same source also lives in MODEL_QWEN4EXP_SOURCES for M1+ integration.
+aila_add_host_test(AilaQwen4ExpSoloKvTests
+    SOURCES "${AILA_REPO_ROOT}/tests/models/Qwen4ExpSoloKvTests.cpp"
+            "${AILA_REPO_ROOT}/src/models/qwen4_exp/Qwen4ExpSoloKv.cpp"
+    INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src"
+    LABELS "cpu;models"
+    TIMEOUT 60
+)
+
 aila_add_host_test(AilaYolo26ModelSpecTests
     SOURCES "${AILA_REPO_ROOT}/tests/vision/Yolo26ModelSpecTests.cpp"
     DEFINES AILA_STATIC_LIB

@@ -120,6 +120,7 @@ set(MODEL_QWEN4EXP_SOURCES
     src/models/qwen4_exp/Qwen4ExpMtpDraft.cpp
     src/models/qwen4_exp/Qwen4ExpMtpRuntime.cpp
     src/models/qwen4_exp/Qwen4ExpPrefill.cpp
+    src/models/qwen4_exp/Qwen4ExpSoloKv.cpp
 )
 
 set(MODEL_AUDIO_SOURCES
