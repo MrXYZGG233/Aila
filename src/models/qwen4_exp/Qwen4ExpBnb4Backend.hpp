@@ -891,6 +891,7 @@ public:
     bool IsMlxAffine() const noexcept { return is_mlx_; }
     bool IsCtInt4() const noexcept { return is_ct_int4_; }
     bool ExpertIsMlx4() const noexcept { return expert_is_mlx4_; }
+    bool ExpertIsAwqG128() const noexcept { return expert_is_awq_g128_; }
     const std::string& WeightPrefix() const noexcept { return weight_prefix_; }
 
 private:
@@ -1032,6 +1033,7 @@ private:
     bool is_mlx_ = false;
     bool is_ct_int4_ = false;
     bool expert_is_mlx4_ = false;
+    bool expert_is_awq_g128_ = false;
     bool raw_hf_norms_ = false;
     std::string weight_prefix_ = "model.language_model.";
     // P3: opt-in routing collector for offline hotset profile export
