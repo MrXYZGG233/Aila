@@ -23,6 +23,7 @@ enum class QuantizationTier {
     MlxAffine,
     MlxMxfp4,
     CtPackInt4,
+    AilaInt4Sym,
 };
 
 // Validate model family, quantization metadata/bounds, and exact hybrid specs

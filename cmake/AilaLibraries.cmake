@@ -64,8 +64,16 @@ set(MOE_CACHE_SOURCES
 set(MODEL_DENSE_SOURCES
     src/ops/muse_glimmer/MuseGlimmerOps.cpp
     src/ops/muse_glimmer/MuseGlimmerL0Ops.cpp
+    src/ops/muse_glimmer/MuseGlimmerBnb4L0Ops.cpp
+    src/ops/muse_glimmer/MuseGlobalKvInt8.cpp
+    src/ops/muse_glimmer/MuseKvqsa13Global.cpp
+    src/ops/muse_glimmer/MusePrefillAttnXmx.cpp
     src/models/qwen3/Qwen3Backend.cpp
     src/models/muse_glimmer/MuseGlimmerBackend.cpp
+    src/models/muse_glimmer/MuseGlimmerBnb4Backend.cpp
+    src/models/muse_glimmer/MuseGlimmerL0Decode.cpp
+    src/models/muse_glimmer/MuseGlimmerOneDnnPrefill.cpp
+    src/models/muse_glimmer/MusePrefixCache.cpp
 )
 
 set(MODEL_MISTRAL5_SOURCES
@@ -85,6 +93,10 @@ set(MODEL_DORY2_SOURCES
 
 set(VISION_QWEN35_SOURCES
     src/vision/Qwen35VisionEncoder.cpp
+)
+
+set(VISION_MUSE_GLIMMER_SOURCES
+    src/vision/MuseGlimmerVisionEncoder.cpp
 )
 
 set(MODEL_QWEN35_SOURCES
@@ -379,10 +391,35 @@ else()
     set_source_files_properties(src/ops/MlxAffineCpuOps.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
 endif()
 
+add_library(AilaVisionMuseGlimmer STATIC ${VISION_MUSE_GLIMMER_SOURCES})
+target_compile_definitions(AilaVisionMuseGlimmer PRIVATE AILA_STATIC_LIB)
+target_link_libraries(AilaVisionMuseGlimmer PRIVATE AilaSyclKernelOptions)
+target_link_libraries(AilaVisionMuseGlimmer PUBLIC AilaCoreOps)
+target_include_directories(AilaVisionMuseGlimmer PUBLIC
+    "${PROJECT_SOURCE_DIR}/include"
+    "${PROJECT_SOURCE_DIR}/src"
+)
+
 add_library(AilaModelDense STATIC ${MODEL_DENSE_SOURCES})
 target_compile_definitions(AilaModelDense PRIVATE AILA_STATIC_LIB)
 target_link_libraries(AilaModelDense PRIVATE AilaSyclKernelOptions)
-target_link_libraries(AilaModelDense PUBLIC AilaCoreOps)
+target_link_libraries(AilaModelDense PUBLIC AilaCoreOps AilaVisionMuseGlimmer)
+if(AILA_ENABLE_ONEDNN_PREFILL)
+    set(AILA_ONEDNN_ROOT "" CACHE PATH "oneDNN installation root (e.g. Intel oneAPI dnnl/latest)")
+    if(WIN32 AND NOT AILA_ONEDNN_ROOT AND EXISTS "C:/Program Files (x86)/Intel/oneAPI/dnnl/latest")
+        set(AILA_ONEDNN_ROOT "C:/Program Files (x86)/Intel/oneAPI/dnnl/latest")
+    endif()
+    find_path(AILA_ONEDNN_INCLUDE_DIR NAMES oneapi/dnnl/dnnl.hpp HINTS "${AILA_ONEDNN_ROOT}" PATH_SUFFIXES include)
+    find_library(AILA_ONEDNN_LIB NAMES dnnl HINTS "${AILA_ONEDNN_ROOT}" PATH_SUFFIXES lib)
+    if(AILA_ONEDNN_INCLUDE_DIR AND AILA_ONEDNN_LIB)
+        message(STATUS "Aila: oneDNN prefill ENABLED (${AILA_ONEDNN_LIB})")
+        target_compile_definitions(AilaModelDense PRIVATE AILA_HAS_ONEDNN_PREFILL=1)
+        target_include_directories(AilaModelDense PRIVATE "${AILA_ONEDNN_INCLUDE_DIR}")
+        target_link_libraries(AilaModelDense PUBLIC "${AILA_ONEDNN_LIB}")
+    else()
+        message(WARNING "AILA_ENABLE_ONEDNN_PREFILL=ON but oneDNN not found; building without it")
+    endif()
+endif()
 target_include_directories(AilaModelDense PUBLIC
     "${PROJECT_SOURCE_DIR}/include"
     "${PROJECT_SOURCE_DIR}/src"
@@ -478,7 +515,7 @@ add_library(AilaDFlash2Draft STATIC
 )
 target_compile_definitions(AilaDFlash2Draft PRIVATE AILA_STATIC_LIB)
 target_link_libraries(AilaDFlash2Draft PRIVATE AilaSyclKernelOptions)
-target_link_libraries(AilaDFlash2Draft PUBLIC AilaCoreOps)
+target_link_libraries(AilaDFlash2Draft PUBLIC AilaCoreOps AilaModelDense)
 target_include_directories(AilaDFlash2Draft PUBLIC
     "${PROJECT_SOURCE_DIR}/include"
     "${PROJECT_SOURCE_DIR}/src"
@@ -642,6 +679,7 @@ else()
         AilaInferenceCore
         AilaModelDense
         AilaVisionQwen35
+        AilaVisionMuseGlimmer
         AilaModelQwen35
         AilaModelQwen4ExpArena
         AilaModelQwen4Exp

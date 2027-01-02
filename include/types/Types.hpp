@@ -472,6 +472,24 @@ struct VisionConfig {
     int patch_size = 0;
     int temporal_patch_size = 0;
     int spatial_merge_size = 0;
+
+    // Muse Glimmer vision tower extensions (ViT-G/14 style)
+    int projector_hidden_size = 0;
+    int max_position_embeddings = 0;
+    int pos_emb_height = 0;
+    int pos_emb_width = 0;
+    int video_compression_ratio = 1;
+    float layer_norm_eps = 1e-5f;
+    float rope_theta = 10000.0f;
+    bool use_ij_pos_encoding = false;
+    std::vector<std::string> layer_types;
+
+    bool is_window_layer(int layer_idx) const {
+        if (layer_idx < 0 || static_cast<size_t>(layer_idx) >= layer_types.size()) {
+            return false;
+        }
+        return layer_types[static_cast<size_t>(layer_idx)] == "window_attention";
+    }
 };
 
 struct TensorQuantOverride {
@@ -583,8 +601,14 @@ struct MuseGlimmerTextConfig {
     float rope_theta = 500000.0f;
     float output_multiplier = 1.0f;
     float final_logit_softcapping = 20.0f;
+    bool attention_bias = false;
     bool tie_word_embeddings = false;
+    bool gated_attention = true;
+    bool qk_norm_weightless = true;
+    bool embed_norm_weightless = true;
     int bos_token_id = 200000;
+    int eos_token_id = 200001;
+    int pad_token_id = 200018;
     std::vector<int> eos_token_ids;
     std::vector<std::string> layer_types;   // "sliding_attention" | "full_attention"
     std::vector<float> layer_rope_theta;    // 0.0f => NoPE
@@ -601,6 +625,10 @@ struct MuseGlimmerTextConfig {
             return layer_rope_theta[static_cast<size_t>(layer_idx)];
         }
         return is_sliding_layer(layer_idx) ? rope_theta : 0.0f;
+    }
+
+    bool has_rope_for_layer(int layer_idx) const {
+        return rope_theta_for_layer(layer_idx) > 0.0f;
     }
 };
 

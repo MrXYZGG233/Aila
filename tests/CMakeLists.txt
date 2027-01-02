@@ -62,6 +62,13 @@ aila_add_host_test(AilaPipelinePlanTests
     TIMEOUT 30
 )
 
+aila_add_host_test(AilaParallelStageLoadTests
+    SOURCES "${AILA_REPO_ROOT}/tests/core/ParallelStageLoadTests.cpp"
+    INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src"
+    LABELS "cpu;core;pipeline"
+    TIMEOUT 30
+)
+
 aila_add_host_test(AilaMoeCachePolicyTests
     SOURCES "${AILA_REPO_ROOT}/tests/memory/MoeCachePolicyTests.cpp"
     INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src"
@@ -638,6 +645,66 @@ add_test(NAME AilaMuseGlimmerRealFixtureTests
     COMMAND AilaMuseGlimmerTests --real-only)
 set_tests_properties(AilaMuseGlimmerRealFixtureTests PROPERTIES
     LABELS "gpu;models;muse_glimmer" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+aila_add_host_test(AilaMuseGlimmerModelSpecTests
+    SOURCES "${AILA_REPO_ROOT}/tests/models/MuseGlimmerModelSpecTests.cpp"
+    DEFINES AILA_STATIC_LIB
+    INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src"
+    LIBS AilaCore
+    LABELS "cpu;modelspec;muse_glimmer"
+    TIMEOUT 60
+)
+
+aila_add_gpu_test(AilaMuseGlimmerSessionTests
+    SOURCES "${AILA_REPO_ROOT}/tests/inference/MuseGlimmerSessionTests.cpp"
+    DEFINES AILA_STATIC_LIB
+    INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src"
+    LIBS AilaLib
+    LABELS "gpu;inference;muse_glimmer"
+    SKIP_RETURN_CODE 77
+    TIMEOUT 600
+)
+
+aila_add_gpu_test(AilaMuseGlimmerPpTests
+    SOURCES "${AILA_REPO_ROOT}/tests/models/MuseGlimmerPpTests.cpp"
+    DEFINES AILA_STATIC_LIB
+    INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src"
+    LIBS AilaLib
+    LABELS "gpu;models;muse_glimmer"
+    SKIP_RETURN_CODE 77
+    TIMEOUT 600
+)
+
+aila_add_gpu_test(AilaDFlash2MuseGlimmerTests
+    SOURCES "${AILA_REPO_ROOT}/tests/models/DFlash2MuseGlimmerTests.cpp"
+    DEFINES AILA_STATIC_LIB
+    INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src"
+    LIBS AilaDFlash2Draft simdjson
+    LABELS "gpu;models;dflash2;muse_glimmer"
+    SKIP_RETURN_CODE 77
+    TIMEOUT 300
+)
+
+aila_add_gpu_test(AilaMuseGlimmerDflash2E2ETests
+    SOURCES "${AILA_REPO_ROOT}/tests/models/MuseGlimmerDflash2E2ETests.cpp"
+    DEFINES AILA_STATIC_LIB
+    INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src"
+    LIBS AilaLib
+    LABELS "gpu;models;dflash2;muse_glimmer"
+    SKIP_RETURN_CODE 77
+    TIMEOUT 600
+)
+
+aila_add_gpu_test(AilaMuseGlimmerVisionEncoderTests
+    SOURCES "${AILA_REPO_ROOT}/tests/vision/MuseGlimmerVisionEncoderTests.cpp"
+    DEFINES AILA_STATIC_LIB
+    INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src"
+    LIBS AilaVisionMuseGlimmer simdjson
+    LABELS "gpu;vision;muse_glimmer"
+    RESOURCE_LOCK aila_gpu
+    SKIP_RETURN_CODE 77
+    TIMEOUT 300
+)
 
 aila_add_gpu_test(AilaMistralLarge5Tests
     SOURCES "${AILA_REPO_ROOT}/tests/models/MistralLarge5Tests.cpp"

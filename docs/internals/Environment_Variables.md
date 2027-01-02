@@ -592,6 +592,7 @@ See [multi-gpu.md](../serving/multi-gpu.md) for deployment examples, mutual-excl
 | `AILA_PP_PINGPONG` | bool | `1` | Enable PP ping-pong scheduling across stages. |
 | `AILA_PP_SPEC_PINGPONG` | bool | `1` | Enable PP ping-pong scheduling during speculative decoding. |
 | `AILA_PP_SHARED_CTX` | bool | platform default | Allow shared Level Zero context across PP stages. |
+| `AILA_PP_PARALLEL_LOAD` | bool | `0` | Load PP follower stages concurrently with Stage 0 via `ParallelStageLoadScope` / `LoadStagesParallel` (`0` preserves sequential stage loading). Shared `ModelWeights` mmaps must not be released until all stages finish loading. |
 | `AILA_PP_PROFILE` | bool | `0` | Emit per-stage PP timing diagnostics. |
 | `AILA_PP_PREWARM_SESSIONS` | int | `min(4, sessions)` | Number of empty idle sessions pre-created at startup on PP workers when `--reuse-sessions 1` is enabled (`0` disables prewarm), eliminating first-burst `CreateSession` serialization against `LifecycleLock`/`StepLock` during concurrent prefill arrival. |
 | `AILA_DP_DEVICES` | string | unset | Comma-separated GPU list for `AilaServer` Data Parallelism (e.g. `0,1` or `level_zero:0,level_zero:1`); CLI equivalent `--dp-devices`. |
@@ -670,6 +671,97 @@ See [multi-gpu.md](../serving/multi-gpu.md) for deployment examples, mutual-excl
 | `AILA_MG_DFLASH2_CONF_T` | float | `0.45` | Sampling draft confidence `q(chosen)` threshold used to truncate `V_len` to `{4, 8, 12, 16}` when `AILA_MG_DFLASH2_DYN_VLEN=1`. |
 | `AILA_MG_PREFILL_CHUNK` | int | `512` | Deprecated alias (prefer `AILA_PREFILL_CHUNK`). Maximum prompt tokens processed per prefill chunk under `DFlash2Runtime::PrefillMuseGlimmer`. |
 | `AILA_MG_PROFILE` | bool | `0` | Print per-forward timing breakdown (`embed`, `d2h`, `cpu_mlp`, `copy_wait`, `slot_wait`, `lmhead`, `total` ms) in `MuseGlimmerBackend::Forward`, plus `[MG DynVlen]` bucket info when DFlash 2 is active. |
+| `AILA_MUSE_ONEDNN_PREFILL` | bool | `1` | Enable optional oneDNN `s4_ba` prefill path when built with `AILA_ENABLE_ONEDNN_PREFILL=ON`. |
+| `AILA_MUSE_ONEDNN_S4_INPLACE` | bool | `1` | Allow one-shot in-place repack of Aurex INT4Sym weights into oneDNN `s4` `format_tag::ba` layout. |
+| `AILA_MUSE_ONEDNN_W4A8` | int | `1` | oneDNN W4A8 prefill mode (`0`=bf16xs4, `1`=s8xs4 per-token, `2`=s8xs4 per-group64, `3`=hybrid). |
+| `AILA_MUSE_ONEDNN_M1_BF16_SCALES` | bool | `0` | Use BF16 weight scales instead of F32 in oneDNN `s8xs4` per-token prefill mode. |
+| `AILA_MUSE_ONEDNN_TAIL_MIN_M` | int | `384` | Skip oneDNN cold-JIT compilation for uncached non-multiple-of-64 tails below this M (`0` disables). |
+| `AILA_MUSE_FUSED_SWIGLU_QUANT` | bool | `1` | Fuse SwiGLU activation with dynamic INT8 quantization into oneDNN `s8xs4` `down_proj` prefill. |
+| `AILA_DFLASH2_FUSED_QKV` | bool | `1` | Fuse DFlash2 INT4Sym Q/K/V weights into one `s4_ba` matrix for `ForwardBlockBatch`. |
+| `AILA_MUSE_DFLASH2_BATCH` | bool | `1` | Enable batched DFlash2 draft forward path (`ForwardBlockBatch`) using oneDNN `s4_ba`. |
+| `AILA_DF2_FUSE_CONV_RES` | bool | `1` | Fuse residual add into DFlash2 grouped convolution kernel in `ForwardBlockBatch`. |
+| `AILA_DF2_FUSE_CONV_NORM` | bool | `1` | Fuse residual add and RMSNorm into DFlash2 side=1 grouped convolution kernel in `ForwardBlockBatch`. |
+| `AILA_DF2_CONV_P_MODE` | int | `1` | oneDNN mode for DFlash2 conv kernel projection in `ForwardBlockBatch` (`0`=bf16xs4, `1`=s8xs4). |
+| `AILA_DF2_PAR_TREE` | bool | `1` | Run CPU DFlash2 draft tree selection in parallel across batch slots using a persistent worker pool. |
+| `AILA_DF2_TRIM_TAIL_PROP` | bool | `1` | Trim DFlash2 draft LM-head, Top-K, and selector rows to `max_chunk-1` in batch drafting. |
+| `AILA_DF2_PACK_KERNEL` | bool | `1` | Use fused GPU pack kernel for DFlash2 batch Q/K/V buffer assembly. |
+| `AILA_DF2_LPROF` | bool | `0` | Log per-stage timing breakdown inside `DFlash2DraftModel::ForwardBlockBatch`. |
+| `AILA_DFLASH2_L0_BF16_GEMM` | bool | `1` | Use BF16 GEMM path inside DFlash2 Level Zero draft command lists when available. |
+| `AILA_L0_PROPS` | bool | `0` | Print Level Zero device properties on MuseGlimmer L0 ops initialization. |
+| `AILA_MUSE_ATTN_GQA_SPLIT` | bool | `1` | Enable Split-K GQA decode attention inside MuseGlimmer L0 decode graph. |
+| `AILA_MUSE_BATCH_GRAPH` | bool | `1` | Enable Level Zero batched decode command-list graph on MuseGlimmerBnb4Backend. |
+| `AILA_MUSE_BF16_ABSMAX` | bool | `1` | Store INT4Sym/NF4 LM head group scales as BF16 in MuseGlimmerBnb4Backend. |
+| `AILA_MUSE_DECODE_GRAPH` | bool | `1` | Enable Level Zero single-token decode graph on MuseGlimmerBnb4Backend. |
+| `AILA_MUSE_DIRECT_RING_SDPA` | bool | `1` | Read sliding-window ring KV directly in MuseGlimmer SDPA kernels. |
+| `AILA_MUSE_FAST_PREFILL_ATTN` | bool | `1` | Use fused GQA16 prefill attention kernel on MuseGlimmerBnb4Backend. |
+| `AILA_MUSE_FAST_VERIFY_ATTN` | bool | `1` | Use fused GQA16 verify attention kernel on MuseGlimmerBnb4Backend. |
+| `AILA_MUSE_FUSED_NORM` | bool | `1` | Fuse post-norm and residual add in MuseGlimmerBnb4Backend verify batch. |
+| `AILA_MUSE_FUSED_PREFILL_NORM` | bool | `1` | Fuse post-norm and residual add in MuseGlimmerBnb4Backend prefill. |
+| `AILA_MUSE_FUSED_PREFILL_PREP` | bool | `1` | Fuse QK-norm, RoPE, and KV write during MuseGlimmerBnb4Backend prefill. |
+| `AILA_MUSE_HOST_EMBED` | bool | `auto` | Keep MuseGlimmer embedding table in host RAM for large models. |
+| `AILA_MUSE_L0_HEAD_ARGMAX` | bool | `1` | Fuse greedy argmax-margin epilogue inside MuseGlimmer L0 decode head. |
+| `AILA_MUSE_LM_HEAD_INT4SYM` | bool | `1` | Quantize MuseGlimmer untied LM head to INT4Sym (gs=64) in VRAM. |
+| `AILA_MUSE_LM_HEAD_NF4` | bool | `0` | Fallback opt-in NF4 LM head when AILA_MUSE_LM_HEAD_INT4SYM=0. |
+| `AILA_MUSE_LM_HEAD_ONEDNN` | bool | `1` | Use oneDNN s4_ba path for MuseGlimmer LM head at large M. |
+| `AILA_MUSE_LM_HEAD_Q8` | bool | `auto` | Use W8A16 Q8 LM head when INT4Sym/NF4 LM head is disabled. |
+| `AILA_MUSE_LM_HEAD_S4_BA` | bool | `1` | Repack INT4Sym LM head in-place to oneDNN s4 format_tag::ba. |
+| `AILA_MUSE_PARALLEL_LOAD` | bool | `1` | Load MuseGlimmer PP follower stages concurrently across GPUs. |
+| `AILA_MUSE_PP_EVEN_CHUNK` | bool | `1` | Balance MuseGlimmer PP prefill micro-chunks evenly across stages. |
+| `AILA_MUSE_PP_L0_RELAY` | bool | `1` | Use L0-backed relay path for MuseGlimmer PP stage activation transfer. |
+| `AILA_MUSE_PP_PINGPONG` | bool | `1` | Enable 2-stage decode/verify ping-pong on MuseGlimmer PP=2. |
+| `AILA_MUSE_PP_TAIL_CHUNK` | bool | `0` | Opt-in short tail micro-chunk for MuseGlimmer PP prefill. |
+| `AILA_MUSE_PREFILL_CHUNK` | int | `-1` | Override MuseGlimmerBnb4Backend prefill chunk size (-1=auto). |
+| `AILA_MUSE_PREFIX_CACHE` | bool | `0` | Enable opt-in host-RAM 64-token radix prefix cache for MuseGlimmer. |
+| `AILA_MUSE_PREFIX_CACHE_MB` | int | `4096` | Host-RAM budget in MiB for MuseGlimmer radix prefix cache. |
+| `AILA_MUSE_PROFILE_PP_RELAY` | bool | `0` | Log MuseGlimmer PP=2 relay timing diagnostics for decode. |
+| `AILA_MUSE_PROFILE_VERIFY` | bool | `0` | Log per-stage timing breakdown inside MuseGlimmer verify path. |
+| `AILA_MUSE_RING_MULT` | int | `2` | Sliding-window KV ring multiplier (window * mult; clamped to 2..16). |
+| `AILA_MUSE_SPLITK_EPILOGUE` | bool | `1` | Fuse Split-K epilogue in MuseGlimmer L0 verify graph. |
+| `AILA_MUSE_VB_BATCH_ATTN` | bool | `1` | Use batched attention kernel in MuseGlimmer verify batch. |
+| `AILA_MUSE_VB_FUSED_SWIGLU` | bool | `1` | Use fused SwiGLU down-proj in MuseGlimmer verify batch. |
+| `AILA_MUSE_VB_LAYER_PROF` | bool | `0` | Log per-layer timing breakdown in MuseGlimmer verify batch. |
+| `AILA_MUSE_VB_MAX_CHUNK` | int | `12` | Maximum per-slot draft chunk width (`2..16`) inside MuseGlimmer VerifyBatch / PairPP (default `12`, i.e., `M=48` at `c=4`). |
+| `AILA_MUSE_VB_PAIR_PINGPONG` | bool | `1` | Enable overlapped `3+3`/`4+4` Pair Ping-Pong verify batching for `c>=6` MuseGlimmer sessions. |
+| `AILA_MUSE_VB_PAIR_MIN_GROUP` | int | `3` | Minimum group size (`2..4`) for Pair Ping-Pong verify batching (`3` keeps `c=4` on single VerifyBatch). |
+| `AILA_MUSE_PRESIZE_ROWS` | int | `768` | Pre-size MuseGlimmer runtime/prefill workspace buffers at `load()` to avoid mid-serving resizes/recompiles. |
+| `AILA_PREFILL_SHORT_PRIORITY` | bool | `1` | Prioritize short prompts (`<=4096t`) ahead of long prefills (`>=8192t`) with anti-starvation cap. |
+| `AILA_PREFILL_PREEMPT_SLICE` | int | `2304` | Prefill slice cap (tokens) applied only when waiting/runnable short work is queued. |
+| `AILA_PREFILL_SLICE_MAX` | int | `0` | Optional global prefill slice cap (tokens, `>=256`; `0` disables global slicing). |
+| `AILA_PREFILL_INTRA_YIELD` | bool | `1` | Enable cooperative `768`-row intra-prefill yielding on PP head stage when short work arrives. |
+| `AILA_DFLASH2_ASYNC_PREQUANT` | bool | `1` | Pre-quantize DFlash-2 CPU weights via `PrewarmQuantCpu` during MuseGlimmer load. |
+| `AILA_DFLASH2_PREQUANT_THREADS` | int | `8` | CPU thread count (`1..32`) for DFlash-2 pre-quantization. |
+| `AILA_DFLASH2_DISK_CACHE` | bool | `1` | Cache pre-quantized DFlash-2 tensors (`AIDF2PQ1`, FNV-1a keyed) under `%LOCALAPPDATA%\Aila\df2_cache\`. |
+| `AILA_MUSE_VERIFY_BATCH` | bool | `1` | Enable batched DFlash2 verify execution in MuseGlimmerBnb4Backend. |
+| `AILA_MUSE_VERIFY_GRAPH` | bool | `1` | Enable Level Zero M=2..16 verify command-list graph on MuseGlimmerBnb4Backend. |
+| `AILA_MUSE_VERIFY_L0_PROF` | bool | `0` | Log per-layer L0 timestamp breakdown in MuseGlimmer verify graph. |
+| `AILA_MUSE_WIRE_I8` | bool | `0` | Opt-in symmetric INT8 activation relay for MuseGlimmer PP prefill. |
+| `AILA_PP_COPY_ENGINE` | bool | `0` | Use ordinal-1 L0 Copy Engine for InterGpuTransport pinned-host transfers (default 0). |
+| `AILA_PP_TEST_FAIL_CHUNK` | int | `-1` | Fault-injection hook: fail MuseGlimmer PP prefill at this micro-chunk index (-1=off). |
+| `AILA_MUSE_GLOBAL_KV_INT8` | bool | `1` | Enable symmetric INT8 KV cache on MuseGlimmer 13 global layers (paired with Stage 6 DPAS). |
+| `AILA_MUSE_GLOBAL_KV_INT8_DPAS` | bool | `1` | Enable Stage 6 INT8-XMX prefill DPAS kernels (required for Stage 4b INT8 KV). |
+| `AILA_MUSE_GLOBAL_KV_HOST` | bool | `0` | Place MuseGlimmer INT8 global KV cache in pinned host RAM. |
+| `AILA_MUSE_GI8_DECODE_DP4A` | bool | `1` | Use dp4a INT8 dot-product kernel for MuseGlimmer global KV decode attention. |
+| `AILA_MUSE_I8_DPAS_1BAR` | int | `2` | Barrier mode for MuseGlimmer INT8-XMX prefill DPAS kernel. |
+| `AILA_MUSE_I8_DPAS_G16` | bool | `1` | Use G16 tiling in MuseGlimmer INT8-XMX prefill DPAS kernel. |
+| `AILA_MUSE_I8_DPAS_8ROW` | bool | `1` | Use 8-row Q tiling in MuseGlimmer INT8-XMX prefill DPAS kernel. |
+| `AILA_MUSE_I8_DPAS_STREAM` | int | `2` | Streaming cache hint mode for MuseGlimmer INT8-XMX prefill DPAS. |
+| `AILA_MUSE_RING_PREFILL_INT8` | bool | `0` | Closed NO-GO: disabled by default; INT8 sliding-window ring KV prefill. |
+| `AILA_MUSE_KVQSA_MODEL` | string | `` | Opt-in path to KVQSA-13Global sparse attention adapter weights. |
+| `AILA_MUSE_KVQSA_TOPK` | int | `512` | Top-K pages retained per query in KVQSA-13Global sparse attention. |
+| `AILA_MUSE_KVQSA_MIN_POS` | int | `4096` | Minimum context position before KVQSA-13Global sparse decode activates. |
+| `AILA_MUSE_KVQSA_PREFILL` | bool | `0` | Enable opt-in KVQSA-13Global sparse attention during long prefill. |
+| `AILA_MUSE_KVQSA_PREFILL_MIN_POS` | int | `16384` | Minimum context position before KVQSA-13Global sparse prefill activates. |
+| `AILA_MUSE_KVQSA_SINK_PAGES` | int | `2` | Initial sink pages always retained by KVQSA-13Global. |
+| `AILA_MUSE_KVQSA_RECENT_PAGES` | int | `4` | Trailing recent pages always retained by KVQSA-13Global. |
+| `AILA_MUSE_KVQSA_PREFILL_SUBROWS` | int | `768` | Rows processed per sub-tile in KVQSA-13Global sparse prefill (default `768`). |
+| `AILA_MUSE_KVQSA_FAST_COMPACT` | bool | `1` | Use 32-WG deterministic 2-phase KVQSA-13Global compaction kernel (`2.36x` faster). |
+| `AILA_MUSE_KVQSA_PROF` | bool | `0` | Enable opt-in L0 timestamp profiling inside KVQSA-13Global kernels. |
+| `AILA_MUSE_VERIFY_SLIDING_XMX` | bool | `1` | Use XMX dpas stage-1 kernel for MuseGlimmer sliding verify attention (M>=4). |
+| `AILA_MUSE_XMX_PREFILL_ATTN` | bool | `1` | Enable XMX dpas GQA16 BF16 prefill attention kernel on MuseGlimmer. |
+| `AILA_MUSE_XMX_PREFILL_32KEY` | bool | `1` | Use 32-key tile variant in MuseGlimmer XMX prefill attention. |
+| `AILA_MUSE_XMX_PREFILL_4ROW` | bool | `1` | Use 4-row Q variant in MuseGlimmer XMX prefill attention. |
+| `AILA_MUSE_XMX_SINGLE_P` | bool | `1` | Use single-pass softmax scaling in MuseGlimmer XMX prefill attention. |
+| `AILA_MUSE_VISION` | bool | `0` | Enable opt-in 50-layer BF16 ViT-G vision encoder for MuseGlimmer image inputs. |
 
 ---
 
@@ -762,3 +854,23 @@ The variables below are low-level kernel, scheduler, CPU-offload, and diagnostic
 | `AILA_QSA_K_ONLY_PROJ` | bool | `1` | Use K-only projection optimization in QSA prefill (`Qwen4ExpPrefill.cpp`). |
 | `AILA_QSA_SELECTOR` | int | `-1` (auto) | Override QSA block selector kernel implementation (`QsaIndexerOps.cpp`). |
 | `AILA_QSA_XMX_BLOCK_SCORES` | bool | `1` | Use XMX-accelerated QSA compressed-K block scoring (`QsaIndexerOps.cpp`). |
+| `AILA_DFLASH2_LOG_STATS` | bool | `0` | Log per-step DFlash2 acceptance and timing statistics (`DFlash2Runtime.cpp`). |
+| `AILA_MUSEGLIMMER_DFLASH2_PREFILL_CHUNK` | int | `256` | Maximum chunk size used when capturing MuseGlimmer DFlash2 prefill context (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_ADAPTIVE_MIN_ROWS` | int | `4` | Minimum verify rows when `AILA_MUSE_ADAPTIVE_VERIFY=1` (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_ADAPTIVE_VERIFY` | int | `0` | Enable confidence-based adaptive verify length cutoff for MuseGlimmer DFlash2 (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_DRAFT_TREES` | bool | `1` | Enable draft tree verification in MuseGlimmer batched DFlash2 rounds (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_DRAFT_TREE_CHILDREN` | int | `6` | Maximum branching factor per node in MuseGlimmer DFlash2 draft trees (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_LOG_MARGINS` | bool | `0` | Log per-slot DFlash2 draft margins/probabilities during MuseGlimmer decode (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_LOOKUP_MAX_NGRAM` | int | `8` | Maximum suffix n-gram length for zero-VRAM MuseGlimmer prompt lookup (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_LOOKUP_MIN_NGRAM` | int | `4` | Minimum suffix n-gram length for zero-VRAM MuseGlimmer prompt lookup (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_LOOKUP_SPEC_S0` | int | `1` | Enable speculative Stage 0 prefetch during confident MuseGlimmer prompt-lookup streaks (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_LOOKUP_WINDOW` | int | `4096` | Lookback token window for MuseGlimmer prompt lookup (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_PROMPT_LOOKUP` | int | `1` | Enable zero-VRAM prompt lookup inside MuseGlimmer DFlash2 greedy decode (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_SPECPP_DRAFT_TREES` | bool | `1` | Enable draft trees during MuseGlimmer PP speculative ping-pong (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_SPEC_PP_PROF` | bool | `0` | Log Stage 0/Stage 1 timing breakdowns during MuseGlimmer PP speculative ping-pong (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_VB_BATCH_GREEDY` | bool | `1` | Use batched greedy argmax across MuseGlimmer verify-batch rows (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_VB_PROF` | bool | `0` | Log per-round timing breakdowns for MuseGlimmer verify batches (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_VERIFY_BATCH_MIN_C` | int | `4` | Minimum concurrent sessions (`2..4`) required to enter MuseGlimmer verify batching (`Scheduler.cpp`; default `4` so `SpecPingPong` handles `c=2..3`). |
+| `AILA_MUSE_VERIFY_LOW_PATIENCE` | int | `1` | Consecutive low-confidence slots before adaptive verify cutoff (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_VERIFY_MARGIN_THR` | float | `1.5` | Greedy margin threshold for MuseGlimmer adaptive verify cutoff (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_VERIFY_PROB_THR` | float | `0.35` | Sampling probability threshold for MuseGlimmer adaptive verify cutoff (`DFlash2Runtime.cpp`). |

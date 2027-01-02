@@ -418,13 +418,7 @@ public:
         DeviceState::LifecycleLock lock(*model->device);
         model->device->CheckUsable();
         ExecutionScope stage(model->device->trace.get(), ExecutionStage::SessionReset, TraceFields());
-        ClearPendingVision();
-        appliedVisionSpans.clear();
-        SyncPendingAuxL0();
-        MutateCache([&] { sessionCap->ResetSession(*cache); });
-        if (specCap && specState) {
-            specCap->OnSessionReset(model->device->context, *specState);
-        }
+        ResetSessionStateUnlocked();
         stage.Complete();
         model->device->CheckUsable();
     }
@@ -730,19 +724,32 @@ public:
                 device.context, *cache, posT, posH, posW, textPosDelta);
             appliedVisionSpans = std::move(newSpans);
             if (specCap && specState) {
-                specCap->OnVisionApplied(*cache, *specState, curLen);
+                // Muse Glimmer uses 1D sequential positions (no MRoPE) and DFlash-2
+                // captures the post-override target hidden states during vision prefill.
+                const bool isMuse1D = (model->spec.family == ModelFamily::MuseGlimmer);
+                if (!isMuse1D || curLen == 0) {
+                    specCap->OnVisionApplied(*cache, *specState, curLen);
+                }
             }
         } catch (const aila::memory::AllocationLimitExceeded& error) {
-            if (curLen > 0 && !appliedVisionSpans.empty()) {
-                sessionCap->ResetSession(*cache);
-                appliedVisionSpans.clear();
-            } else {
-                visionCap->ClearSessionEmbeddingOverrides(*cache);
-                visionCap->ClearSessionMropePositions(*cache);
-            }
-            device.DrainNoThrow();
-            device.CheckUsable();
-            throw Error(ErrorCode::ResourceLimit, error.what());
+            RecoverVisionAllocationLimit(
+                error,
+                curLen > 0 && !appliedVisionSpans.empty(),
+                [&]() noexcept { device.DrainNoThrow(); },
+                [&] { device.CheckUsable(); },
+                [&] {
+                    ExecutionScope reset(device.trace.get(), ExecutionStage::SessionReset, TraceFields());
+                    ResetSessionStateUnlocked();
+                    reset.Complete();
+                },
+                [&] {
+                    ClearPendingVision();
+                    appliedVisionSpans.clear();
+                    MutateCache([&] {
+                        visionCap->ClearSessionEmbeddingOverrides(*cache);
+                        visionCap->ClearSessionMropePositions(*cache);
+                    });
+                });
         } catch (const std::exception& error) {
             device.RecordFaultNoThrow(error.what());
             device.DrainNoThrow();
@@ -857,6 +864,11 @@ public:
         return s_spec_pp && specCap != nullptr && specCap->SupportsPipelineSpecPingPong();
     }
 
+    bool SupportsPipelineSpecBatchVerify() const noexcept override {
+        static const bool s_vb = aila::env::read_flag("AILA_MUSE_VERIFY_BATCH", false);
+        return s_vb && specCap != nullptr && specCap->SupportsPipelineSpecBatchVerify();
+    }
+
     bool IsSpecWindowValid() const noexcept override {
         return specCap != nullptr &&
                specCap->IsSpecWindowValid(*cache, specState.get(), model->options.maxSequenceLength);
@@ -953,6 +965,114 @@ public:
             throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
         } catch (...) {
             device.RecordFaultNoThrow("Unknown PP spec ping-pong execution failure");
+            device.DrainNoThrow();
+            throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+        }
+    }
+
+    std::vector<std::optional<DecodeWindowResult>> ExecutePipelineSpecBatchPairBeat(
+        void* poolHandle,
+        const std::vector<BackendSpecPingPongInput>& stage0Inputs, uint32_t stage0Slot,
+        const std::vector<BackendSpecPingPongInput>& tailInputs, uint32_t tailSlot,
+        const std::vector<BackendSpecPingPongInput>& preludeDrafts) override {
+        if (!specCap || !specCap->SupportsPipelineSpecBatchVerify()) {
+            throw Error(ErrorCode::UnsupportedModel, "Model does not support PP spec batch pair ping-pong");
+        }
+        auto convertVec = [&](const std::vector<BackendSpecPingPongInput>& src) {
+            std::vector<SpecPingPongRowInput> dst;
+            dst.reserve(src.size());
+            for (const auto& in : src) {
+                auto* m = static_cast<PolymorphicSessionBackend*>(in.backend);
+                if (!m || m->model.get() != model.get()) {
+                    throw Error(ErrorCode::InvalidArgument, "PP spec batch pair session belongs to another model");
+                }
+                SpecPingPongRowInput out{};
+                out.session = m->cache.get();
+                out.specState = m->specState.get();
+                out.pendingToken = in.pendingToken;
+                out.maxEmitTokens = in.maxEmitTokens;
+                out.acceptToken = in.acceptToken;
+                out.sampling = in.sampling;
+                out.draftNextIfContinuing = in.draftNextIfContinuing;
+                out.nextMaxEmitTokens = in.nextMaxEmitTokens;
+                out.nextSampling = in.nextSampling;
+                dst.push_back(std::move(out));
+            }
+            return dst;
+        };
+        auto s0Rows = convertVec(stage0Inputs);
+        auto tailRows = convertVec(tailInputs);
+        auto preludeRows = convertVec(preludeDrafts);
+
+        aila::ScopedLogDeferral deferLogs;
+        auto& device = *model->device;
+        DeviceState::StepLock lock(device);
+        device.CheckUsable();
+        try {
+            return specCap->ExecutePipelineSpecBatchPairBeat(
+                device.context, poolHandle,
+                s0Rows, stage0Slot, tailRows, tailSlot, preludeRows,
+                model->options.maxSequenceLength, VocabSize());
+        } catch (const Error&) {
+            throw;
+        } catch (const std::invalid_argument& error) {
+            throw Error(ErrorCode::InvalidArgument, error.what());
+        } catch (const std::exception& error) {
+            device.RecordFaultNoThrow(error.what());
+            device.DrainNoThrow();
+            throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+        } catch (...) {
+            device.RecordFaultNoThrow("Unknown PP spec batch pair ping-pong failure");
+            device.DrainNoThrow();
+            throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+        }
+    }
+
+    std::vector<std::optional<DecodeWindowResult>> ExecutePipelineSpecBatchVerify(
+        void* poolHandle,
+        const std::vector<BackendSpecPingPongInput>& rows,
+        uint32_t slot) override {
+        if (!specCap || !specCap->SupportsPipelineSpecBatchVerify()) {
+            throw Error(ErrorCode::UnsupportedModel, "Model does not support PP spec batch verify");
+        }
+        std::vector<SpecPingPongRowInput> converted;
+        converted.reserve(rows.size());
+        for (const auto& in : rows) {
+            auto* m = static_cast<PolymorphicSessionBackend*>(in.backend);
+            if (!m || m->model.get() != model.get()) {
+                throw Error(ErrorCode::InvalidArgument, "PP spec batch verify session belongs to another model");
+            }
+            SpecPingPongRowInput out{};
+            out.session = m->cache.get();
+            out.specState = m->specState.get();
+            out.pendingToken = in.pendingToken;
+            out.maxEmitTokens = in.maxEmitTokens;
+            out.acceptToken = in.acceptToken;
+            out.sampling = in.sampling;
+            out.draftNextIfContinuing = in.draftNextIfContinuing;
+            out.nextMaxEmitTokens = in.nextMaxEmitTokens;
+            out.nextSampling = in.nextSampling;
+            converted.push_back(std::move(out));
+        }
+
+        aila::ScopedLogDeferral deferLogs;
+        auto& device = *model->device;
+        DeviceState::StepLock lock(device);
+        device.CheckUsable();
+        try {
+            return specCap->ExecutePipelineSpecBatchVerify(
+                device.context, poolHandle, converted, slot,
+                model->options.maxSequenceLength, VocabSize());
+        } catch (const Error&) {
+            throw;
+        } catch (const std::invalid_argument& error) {
+            throw Error(ErrorCode::InvalidArgument, error.what());
+        } catch (const std::exception& error) {
+            device.RecordFaultNoThrow(error.what());
+            device.DrainNoThrow();
+            throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+        } catch (...) {
+            device.RecordFaultNoThrow("Unknown PP spec batch verify execution failure");
             device.DrainNoThrow();
             throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
         }
@@ -1216,16 +1336,18 @@ public:
             device.CheckUsable();
             return results;
         } catch (const aila::memory::AllocationLimitExceeded& error) {
-            device.DrainNoThrow();
-            device.CheckUsable();
-            for (size_t i = 0; i < rowCount; ++i) {
-                auto* member = members[i];
-                ExecutionScope reset(device.trace.get(), ExecutionStage::SessionReset, member->TraceFields());
-                member->MutateCache([&] { member->sessionCap->ResetSession(*member->cache); });
-                reset.Complete();
-            }
-            device.CheckUsable();
-            throw Error(ErrorCode::ResourceLimit, error.what());
+            RecoverAllocationLimit(
+                error,
+                [&]() noexcept { device.DrainNoThrow(); },
+                [&] { device.CheckUsable(); },
+                [&] {
+                    for (size_t i = 0; i < rowCount; ++i) {
+                        auto* member = members[i];
+                        ExecutionScope reset(device.trace.get(), ExecutionStage::SessionReset, member->TraceFields());
+                        member->ResetSessionStateUnlocked();
+                        reset.Complete();
+                    }
+                });
         } catch (const std::exception& error) {
             device.RecordFaultNoThrow(error.what());
             device.DrainNoThrow();
@@ -1292,11 +1414,16 @@ private:
 
             SyncPendingAuxL0();
             if (specCap && specState) {
-                const bool visionActive = cache->HasVisionOrMrope() || !appliedVisionSpans.empty();
+                // Muse Glimmer uses 1D sequential positions (no MRoPE), so DFlash-2
+                // captures target hidden states (with injected ViT embeddings) during
+                // vision prefill and continues speculative decode afterwards.
+                const bool isMuse1D = (model->spec.family == ModelFamily::MuseGlimmer);
+                const bool visionActive = !isMuse1D &&
+                    (cache->HasVisionOrMrope() || !appliedVisionSpans.empty());
                 auxCaptured = specCap->BeginForwardHook(
                     context, *cache, *specState, tokenIds.data(),
                     static_cast<int>(tokenIds.size()), startPos,
-                    visionActive, legacyPrefill);
+                    visionActive, legacyPrefill, prefillRemaining);
                 specGuard.cap = specCap;
             }
 
@@ -1326,9 +1453,36 @@ private:
                         options.next_prefill_tokens = nextTokens;
                         options.next_prefill_count = nextCount;
                     }
+                    const bool allowYield = (model->spec.family == ModelFamily::MuseGlimmer) &&
+                                            (prefillRemaining > 2048) &&
+                                            !auxCaptured && (tokenIds.size() > 768);
+                    struct YieldFlagGuard {
+                        ISessionCapability* cap = nullptr;
+                        ~YieldFlagGuard() { if (cap) cap->SetPrefillYieldFlag(nullptr); }
+                    } yfGuard{allowYield ? sessionCap : nullptr};
+                    if (allowYield) {
+                        sessionCap->SetPrefillYieldFlag(&GlobalPrefillYieldSignal());
+                    }
                     forwardedLogits = &sessionCap->ForwardSession(
                         context, *cache, slot.tokenIds.data_as<int>(),
                         static_cast<int>(tokenIds.size()), options);
+                    if (allowYield) {
+                        const size_t actualCount = sessionCap->LastPrefillProcessed(tokenIds.size());
+                        if (actualCount > 0 && actualCount < tokenIds.size()) {
+                            submitted.Complete();
+                            if (specGuard.cap) {
+                                specGuard.cap->EndForwardHook();
+                                specGuard.cap = nullptr;
+                            }
+                            if (specCap && specState) {
+                                specCap->AfterForwardHook(
+                                    context, *cache, *specState, tokenIds, startPos, false);
+                            }
+                            ExecutionResult yr{};
+                            yr.processedTokens = actualCount;
+                            return yr;
+                        }
+                    }
                 }
                 submitted.Complete();
             }
@@ -1371,15 +1525,15 @@ private:
             device.CheckUsable();
             return result;
         } catch (const aila::memory::AllocationLimitExceeded& error) {
-            device.DrainNoThrow();
-            device.CheckUsable();
-            {
-                ExecutionScope reset(device.trace.get(), ExecutionStage::SessionReset, TraceFields());
-                appliedVisionSpans.clear();
-                MutateCache([&] { sessionCap->ResetSession(*cache); });
-                reset.Complete();
-            }
-            throw Error(ErrorCode::ResourceLimit, error.what());
+            RecoverAllocationLimit(
+                error,
+                [&]() noexcept { device.DrainNoThrow(); },
+                [&] { device.CheckUsable(); },
+                [&] {
+                    ExecutionScope reset(device.trace.get(), ExecutionStage::SessionReset, TraceFields());
+                    ResetSessionStateUnlocked();
+                    reset.Complete();
+                });
         } catch (const std::exception& e) {
             device.RecordFaultNoThrow(e.what());
             device.DrainNoThrow();
@@ -1529,6 +1683,8 @@ private:
         try {
             mutate();
             device.context.synchronize();
+        } catch (const std::invalid_argument& error) {
+            throw Error(ErrorCode::InvalidArgument, error.what());
         } catch (const std::exception& error) {
             device.RecordFaultNoThrow(error.what());
             device.DrainNoThrow();
@@ -1544,6 +1700,23 @@ private:
         pendingVisionSegments.clear();
         pendingVisionEmbeddings.clear();
         pendingVisionHiddenSize = 0;
+    }
+
+    void ResetSessionStateUnlocked() {
+        auto& device = *model->device;
+        RunSessionResetSequence(
+            device.fault,
+            [&] { ClearPendingVision(); },
+            [&] { appliedVisionSpans.clear(); },
+            [&] { SyncPendingAuxL0(); },
+            [&] { MutateCache([&] { sessionCap->ResetSession(*cache); }); },
+            [&] {
+                if (specCap && specState) {
+                    specCap->OnSessionReset(device.context, *specState);
+                }
+            },
+            [&](const char* message) noexcept { device.RecordFaultNoThrow(message); },
+            [&]() noexcept { device.DrainNoThrow(); });
     }
 
     std::shared_ptr<LoadedModelState> model;
@@ -1670,6 +1843,11 @@ std::shared_ptr<LoadedModel> LoadedModel::LoadMuseGlimmerMlx4(
     return Load(std::move(runtime), modelDirectory, options, ModelFamily::MuseGlimmer);
 }
 
+std::shared_ptr<LoadedModel> LoadedModel::LoadMuseGlimmerNf4(
+    std::shared_ptr<DeviceRuntime> runtime, const std::string& modelDirectory, ModelOptions options) {
+    return Load(std::move(runtime), modelDirectory, options, ModelFamily::MuseGlimmer);
+}
+
 std::shared_ptr<LoadedModel> LoadedModel::LoadMistralLarge5Mxfp4(
     std::shared_ptr<DeviceRuntime> runtime, const std::string& modelDirectory, ModelOptions options) {
     return Load(std::move(runtime), modelDirectory, options, ModelFamily::MistralLarge5);
@@ -1724,7 +1902,7 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
         throw Error(ErrorCode::UnsupportedModel, error);
     }
 
-    loaded->backend = aila::models::CreateModelBackend(family);
+    loaded->backend = aila::models::CreateModelBackendForSpec(spec);
     auto* sessionCap = loaded->backend ? loaded->backend->AsSessionCapability() : nullptr;
     if (!loaded->backend || !sessionCap) {
         throw Error(ErrorCode::UnsupportedModel, "Unsupported shared-model backend family");

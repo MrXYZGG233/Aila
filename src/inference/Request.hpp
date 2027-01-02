@@ -124,6 +124,7 @@ public:
         size_t count,
         std::array<StepResult, MaxDecodeBatchSize>& outSteps);
     void Cancel() noexcept { cancelRequested.store(true); }
+    void SetPrefillChunkCap(int cap) noexcept { prefillChunkCap.store(cap, std::memory_order_release); }
     // True when a decode-batch row can be fed pendingToken: a token is pending
     // and no unpublished decode-window bonus tokens (DFlash2/MTP) are held.
     bool DecodeBatchReady() const noexcept { return decodeBatchReady.load(std::memory_order_acquire); }
@@ -144,6 +145,7 @@ public:
         PingPongBatchState* inflightTailState,
         uint32_t tailSlot);
     bool SupportsPipelineSpecPingPong() const noexcept { return session->SupportsPipelineSpecPingPong(); }
+    bool SupportsPipelineSpecBatchVerify() const noexcept { return session->SupportsPipelineSpecBatchVerify(); }
     bool SpecWindowEligible(size_t outputSlots) const;
     struct SpecPingPongInflightState {
         std::shared_ptr<RequestState> request;
@@ -167,6 +169,24 @@ public:
         uint32_t tailSlot,
         bool tailDraftNext,
         const std::vector<std::shared_ptr<RequestState>>& preludeDraftReqs);
+    static std::vector<std::vector<StepResult>> StepPipelineSpecBatchVerify(
+        const std::shared_ptr<RequestState>& anchor,
+        void* poolHandle,
+        const std::vector<std::shared_ptr<RequestState>>& requests,
+        const std::vector<size_t>& outputSlots,
+        const std::vector<bool>& draftNextFlags,
+        uint32_t slot);
+    static std::vector<std::vector<StepResult>> StepPipelineSpecBatchPairBeat(
+        const std::shared_ptr<RequestState>& anchor,
+        void* poolHandle,
+        const std::vector<std::shared_ptr<RequestState>>& stage0Reqs,
+        uint32_t stage0Slot,
+        std::vector<SpecPingPongInflightState>& outStage0States,
+        const std::vector<SpecPingPongInflightState>* inflightTailStates,
+        const std::vector<size_t>& tailOutputSlots,
+        uint32_t tailSlot,
+        const std::vector<bool>& tailDraftNext,
+        const std::vector<std::shared_ptr<RequestState>>& preludeDraftReqs);
     RequestSnapshot Snapshot() const;
     RequestProgress Progress() const;
 
@@ -187,6 +207,7 @@ private:
     std::atomic<bool> stepInProgress{false};
     mutable std::mutex stepMutex;
     std::atomic<bool> cancelRequested{false};
+    std::atomic<int> prefillChunkCap{0};
     RequestSnapshot snapshot;
     ops::TokenFrequencyTracker tokenFrequencies;
     std::vector<int> singleTokenBuf_{0};
