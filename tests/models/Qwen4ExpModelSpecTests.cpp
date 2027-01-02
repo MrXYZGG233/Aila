@@ -2,13 +2,16 @@
 #include "types/Types.hpp"
 #include "utils/ModelSpec.hpp"
 #include "ops/MlxAffineHostDequant.hpp"
+#include "ops/MlxAffineHostQuant.hpp"
 
+#include <algorithm>
 #include <iostream>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <cmath>
 #include <type_traits>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -404,7 +407,51 @@ void test_mlx_host_dequant_helper() {
     for (int i = 0; i < 8; ++i) {
         expect(out4[i] == static_cast<float>(i), "4-bit affine host dequant mismatch");
     }
-    std::cout << "[Qwen4ExpModelSpecTests] MLX host dequant helper passed.\n";
+    // 8-bit g64 host quantizer round-trip: per-group min/max affine grid.
+    {
+        constexpr int kRows = 3;
+        constexpr int kCols = 128;
+        std::vector<uint16_t> src(static_cast<size_t>(kRows) * kCols);
+        for (int r = 0; r < kRows; ++r) {
+            for (int c = 0; c < kCols; ++c) {
+                const float v = std::sin(static_cast<float>(r * 31 + c) * 0.13f) * 1.7f +
+                                static_cast<float>(c % 64) * 0.01f;
+                src[static_cast<size_t>(r) * kCols + c] = aila::mlx_host::f32_to_bf16_bits(v);
+            }
+        }
+        std::vector<uint8_t> packed(static_cast<size_t>(kRows) * kCols);
+        std::vector<uint16_t> scales(static_cast<size_t>(kRows) * 2);
+        std::vector<uint16_t> biases(static_cast<size_t>(kRows) * 2);
+        aila::mlx_host::quantize_bf16_rows_to_mlx8_g64(
+            src.data(), kRows, kCols, packed.data(), scales.data(), biases.data(), 2);
+        std::vector<float> s_f(static_cast<size_t>(kRows) * 2);
+        std::vector<float> b_f(static_cast<size_t>(kRows) * 2);
+        for (size_t i = 0; i < s_f.size(); ++i) {
+            s_f[i] = aila::mlx_host::bf16_bits_to_f32(scales[i]);
+            b_f[i] = aila::mlx_host::bf16_bits_to_f32(biases[i]);
+        }
+        std::vector<float> out(static_cast<size_t>(kRows) * kCols);
+        for (int r = 0; r < kRows; ++r) {
+            aila::mlx_host::dequant_row<float, float>(
+                packed.data() + static_cast<size_t>(r) * kCols,
+                s_f.data() + static_cast<size_t>(r) * 2,
+                b_f.data() + static_cast<size_t>(r) * 2,
+                kCols, 8, 64,
+                out.data() + static_cast<size_t>(r) * kCols);
+        }
+        float max_err = 0.0f;
+        for (size_t i = 0; i < src.size(); ++i) {
+            const float ref = aila::mlx_host::bf16_bits_to_f32(src[i]);
+            const int g = static_cast<int>((i % kCols) / 64);
+            const size_t row = i / kCols;
+            const float step = s_f[row * 2 + g];
+            max_err = std::max(max_err, std::abs(out[i] - ref));
+            expect(std::abs(out[i] - ref) <= step * 0.5f + 1e-4f,
+                   "MLX8 host quantizer round-trip error exceeds half step");
+        }
+        expect(max_err < 0.02f, "MLX8 host quantizer error unexpectedly large");
+    }
+    std::cout << "[Qwen4ExpModelSpecTests] MLX host dequant/quant helpers passed.\n";
 }
 
 static std::string resolve_qwen4exp_model_dir(const std::string& cli_model_dir = {}) {
