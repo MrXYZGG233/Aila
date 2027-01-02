@@ -451,6 +451,25 @@ void Qwen4ExpBnb4Backend::CaptureSnapshot(
     }
 }
 
+bool Qwen4ExpBnb4Backend::CaptureTurnCheckpoint(Context& ctx, IBackendSession& ibsession) {
+    auto& session = static_cast<Session&>(ibsession);
+    ValidateSession(session);
+    if (session.snapshots_.empty() || session.currentLength_ <= 0) return false;
+    if (session.gpu_suspended_) return false;
+    const int len = session.currentLength_;
+    CaptureSnapshot(ctx, session, len, 1, /*force=*/true);
+    bool captured = session.HasSnapshotAt(len);
+    if (is_pipeline_head()) {
+        for (size_t p = 0; p < pp_peers_.size() && p < session.peer_sessions_.size(); ++p) {
+            if (session.peer_sessions_[p]) {
+                captured = pp_peers_[p].backend->CaptureTurnCheckpoint(
+                    *pp_peers_[p].ctx, *session.peer_sessions_[p]) && captured;
+            }
+        }
+    }
+    return captured;
+}
+
 int Qwen4ExpBnb4Backend::Truncate(Session& session, int newLength) {
     ValidateSession(session);
     last_forward_was_l0_ = false;

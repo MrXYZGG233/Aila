@@ -37,6 +37,9 @@ public:
         return attached_speculative_.get();
     }
 
+    virtual ISessionReuseCapability* AsSessionReuseCapability() noexcept { return nullptr; }
+    virtual const ISessionReuseCapability* AsSessionReuseCapability() const noexcept { return nullptr; }
+
     virtual IResidencyCapability* AsResidencyCapability() noexcept { return nullptr; }
     virtual const IResidencyCapability* AsResidencyCapability() const noexcept { return nullptr; }
 

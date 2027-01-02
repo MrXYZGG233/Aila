@@ -319,6 +319,12 @@ public:
     // Returns actual restored checkpoint length, possibly below requested.
     wire::SessionInfo Truncate(uint32_t length,
         std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
+    // Optional session_turn_checkpoint_v1 (requires session_context_v1).
+    wire::SessionInfo CaptureTurnCheckpoint(
+        std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
+    // Optional session_kv_shift_v1: move cached positions for non-prefix reuse.
+    wire::SessionInfo ShiftKvRange(uint32_t srcStart, uint32_t count, uint32_t dstStart,
+        std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
     // Optional vision_chat_v1: encode local image files into session-scoped pending vision
     // embeddings, then bind them + MRoPE positions to the finalized tokenized prompt.
     wire::VisionEncodeInfo EncodeVision(std::vector<std::string> imagePaths,

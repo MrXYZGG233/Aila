@@ -28,7 +28,8 @@ void require(bool condition, const std::string& message) {
 bool control_method(wire::Method method) {
     return method != wire::Method::ModelLoad && method != wire::Method::SessionCreate &&
         method != wire::Method::RequestSubmit && method != wire::Method::SessionReset &&
-        method != wire::Method::SessionTruncate && method != wire::Method::WorkerMemoryQuery &&
+        method != wire::Method::SessionTruncate && method != wire::Method::SessionCheckpoint &&
+        method != wire::Method::SessionKvShift && method != wire::Method::WorkerMemoryQuery &&
         method != wire::Method::SessionVisionEncode && method != wire::Method::SessionVisionApply &&
         method != wire::Method::SessionExportState && method != wire::Method::SessionImportState;
 }
@@ -419,6 +420,18 @@ struct InferenceConnection : std::enable_shared_from_this<InferenceConnection> {
             throw InferenceClientError(ClientErrorCode::RemoteError,
                     "Worker did not negotiate session_context_v1", wire::ErrorCode::UnsupportedCapability);
         }
+        if (command.method == wire::Method::SessionCheckpoint &&
+            (std::find(capabilities.begin(), capabilities.end(), "session_context_v1") == capabilities.end() ||
+             std::find(capabilities.begin(), capabilities.end(), "session_turn_checkpoint_v1") == capabilities.end())) {
+            throw InferenceClientError(ClientErrorCode::RemoteError,
+                    "Worker did not negotiate session_turn_checkpoint_v1", wire::ErrorCode::UnsupportedCapability);
+        }
+        if (command.method == wire::Method::SessionKvShift &&
+            (std::find(capabilities.begin(), capabilities.end(), "session_context_v1") == capabilities.end() ||
+             std::find(capabilities.begin(), capabilities.end(), "session_kv_shift_v1") == capabilities.end())) {
+            throw InferenceClientError(ClientErrorCode::RemoteError,
+                    "Worker did not negotiate session_kv_shift_v1", wire::ErrorCode::UnsupportedCapability);
+        }
         if (command.method == wire::Method::WorkerSetLogLevel &&
             std::find(capabilities.begin(), capabilities.end(), "worker_log_control_v1") == capabilities.end()) {
             throw InferenceClientError(ClientErrorCode::RemoteError,
@@ -704,6 +717,8 @@ struct InferenceConnection : std::enable_shared_from_this<InferenceConnection> {
                 if (response.kind == wire::ResponseKind::Result &&
                     (response.method == wire::Method::SessionQuery || response.method == wire::Method::SessionReset ||
                      response.method == wire::Method::SessionTruncate ||
+                     response.method == wire::Method::SessionCheckpoint ||
+                     response.method == wire::Method::SessionKvShift ||
                      response.method == wire::Method::SessionVisionApply ||
                      response.method == wire::Method::SessionImportState)) {
                     require(response.session.sessionId == item->command.sessionId &&
@@ -1527,6 +1542,24 @@ wire::SessionInfo InferenceSession::Reset(std::chrono::milliseconds timeout) {
 }
 wire::SessionInfo InferenceSession::Truncate(uint32_t length, std::chrono::milliseconds timeout) {
     return ContextOperation(wire::Method::SessionTruncate, length, timeout);
+}
+wire::SessionInfo InferenceSession::CaptureTurnCheckpoint(std::chrono::milliseconds timeout) {
+    return ContextOperation(wire::Method::SessionCheckpoint, 0, timeout);
+}
+wire::SessionInfo InferenceSession::ShiftKvRange(uint32_t srcStart, uint32_t count, uint32_t dstStart,
+                                                std::chrono::milliseconds timeout) {
+    OperationOwner operation(connection_);
+    if (released_.load()) throw InferenceClientError(ClientErrorCode::InvalidHandle, "Inference session is released");
+    wire::Command command;
+    command.method = wire::Method::SessionKvShift;
+    command.sessionId = info_.sessionId;
+    command.modelId = info_.modelId;
+    command.maxSequenceLength = info_.capacity;
+    command.maxSessionCacheBytes = info_.cacheBytes;
+    command.kvSrcStart = srcStart;
+    command.kvCount = count;
+    command.kvDstStart = dstStart;
+    return connection_->Call(std::move(command), timeout, false, {}, &released_).session;
 }
 wire::VisionEncodeInfo InferenceSession::EncodeVision(std::vector<std::string> imagePaths,
                                                       std::chrono::milliseconds timeout) {

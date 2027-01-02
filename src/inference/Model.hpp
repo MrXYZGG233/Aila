@@ -120,6 +120,9 @@ public:
     bool VisionEnabled() const noexcept;
     // True when the backend implements ExportState/ImportState (session_state_transfer_v1).
     bool SupportsStateTransfer() const noexcept;
+    // Unified reuse capability probes (see ISessionReuseCapability).
+    bool SupportsTurnCheckpoint() const noexcept;
+    bool SupportsKvShift() const noexcept;
     int VisionImageTokenId() const noexcept;
     size_t ActiveSessions() const;
     size_t SessionReservationBytes() const noexcept;

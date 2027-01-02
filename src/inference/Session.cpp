@@ -124,6 +124,57 @@ int SessionState::Truncate(int length) {
     return restoredLength;
 }
 
+bool SessionState::SupportsTurnCheckpoint() const noexcept {
+    return backend->SupportsTurnCheckpoint();
+}
+
+bool SessionState::CaptureTurnCheckpoint() {
+    aila::ScopedLogDeferral deferLogs;
+    Acquire();
+    bool captured = false;
+    try {
+        std::lock_guard<std::mutex> lock(operationMutex);
+        (void)CheckedContextLength(*backend, capacity);
+        captured = backend->CaptureTurnCheckpoint();
+        if (CheckedContextLength(*backend, capacity) < 0) {
+            throw Error(ErrorCode::RuntimeFault,
+                        "Turn checkpoint changed the session context length");
+        }
+    } catch (...) {
+        Release();
+        throw;
+    }
+    Release();
+    return captured;
+}
+
+bool SessionState::SupportsKvShift() const noexcept {
+    return backend->SupportsKvShift();
+}
+
+bool SessionState::ShiftKvRange(int srcStart, int count, int dstStart) {
+    aila::ScopedLogDeferral deferLogs;
+    Acquire();
+    bool shifted = false;
+    try {
+        std::lock_guard<std::mutex> lock(operationMutex);
+        const int currentLength = CheckedContextLength(*backend, capacity);
+        if (srcStart < 0 || count <= 0 || dstStart < 0 ||
+            srcStart > currentLength - count || dstStart > currentLength - count) {
+            throw Error(ErrorCode::InvalidArgument, "KV shift range is outside the current context");
+        }
+        shifted = backend->ShiftKvRange(srcStart, count, dstStart);
+        if (CheckedContextLength(*backend, capacity) != currentLength) {
+            throw Error(ErrorCode::RuntimeFault, "KV shift changed the session context length");
+        }
+    } catch (...) {
+        Release();
+        throw;
+    }
+    Release();
+    return shifted;
+}
+
 VisionEncodeResult SessionState::EncodeVisionImages(const std::vector<std::string>& imagePaths) {
     aila::ScopedLogDeferral deferLogs;
     Acquire();

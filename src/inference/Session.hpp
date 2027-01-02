@@ -181,6 +181,15 @@ public:
     virtual bool IsLeased() const noexcept { return false; }
     virtual bool IsGpuSuspended() const noexcept { return false; }
     virtual bool SuspendGpuStateLocked() { return false; }
+    virtual bool SupportsTurnCheckpoint() const noexcept { return false; }
+    virtual bool CaptureTurnCheckpoint() { return false; }
+    virtual bool SupportsKvShift() const noexcept { return false; }
+    virtual bool ShiftKvRange(int srcStart, int count, int dstStart) {
+        (void)srcStart;
+        (void)count;
+        (void)dstStart;
+        throw Error(ErrorCode::UnsupportedModel, "Session backend does not support KV position shift");
+    }
     virtual bool SupportsStateTransfer() const noexcept { return false; }
     virtual size_t EstimateStateTransferBytes() const {
         throw Error(ErrorCode::UnsupportedModel, "Session backend does not support state transfer");
@@ -243,6 +252,10 @@ public:
 
     void Reset();
     int Truncate(int length);
+    bool SupportsTurnCheckpoint() const noexcept;
+    bool CaptureTurnCheckpoint();
+    bool SupportsKvShift() const noexcept;
+    bool ShiftKvRange(int srcStart, int count, int dstStart);
     VisionEncodeResult EncodeVisionImages(const std::vector<std::string>& imagePaths);
     void ApplyVisionPrompt(const std::vector<int>& promptIds);
     std::vector<float> ForwardLogits(const std::vector<int>& tokenIds);

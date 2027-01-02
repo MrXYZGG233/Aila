@@ -44,6 +44,99 @@ public:
     virtual bool VisionTextReplayEnabled() const noexcept { return false; }
 };
 
+// Unified per-session reuse contract. Backends opt in by implementing this
+// interface; callers use it for truncate semantics, turn-boundary checkpoint
+// capture, state transfer and optional KV position shifting without depending
+// on a concrete model family.
+enum class SessionTruncateMode : uint8_t {
+    ResetOnly = 0,
+    Exact = 1,
+    Checkpoint = 2,
+    BoundedWindow = 3,
+};
+
+struct SessionReuseTraits {
+    SessionTruncateMode truncate_mode = SessionTruncateMode::ResetOnly;
+    uint32_t checkpoint_stride = 0;
+    bool supports_turn_checkpoint = false;
+    bool supports_state_transfer = false;
+    bool supports_kv_position_shift = false;
+};
+
+class ISessionReuseCapability {
+public:
+    virtual ~ISessionReuseCapability() = default;
+
+    virtual SessionReuseTraits ReuseTraits() const noexcept = 0;
+
+    // Captures a checkpoint at CurrentLength() without changing context length.
+    virtual bool CaptureTurnCheckpoint(Context& ctx, IBackendSession& session) {
+        (void)ctx;
+        (void)session;
+        return false;
+    }
+
+    virtual bool SupportsKvPositionShift(const IBackendSession& session) const noexcept {
+        (void)session;
+        return false;
+    }
+    virtual bool ShiftKvRange(Context& ctx, IBackendSession& session,
+                              int srcStart, int count, int dstStart) {
+        (void)ctx;
+        (void)session;
+        (void)srcStart;
+        (void)count;
+        (void)dstStart;
+        return false;
+    }
+
+    virtual bool SupportsStateTransfer() const noexcept {
+        return ReuseTraits().supports_state_transfer;
+    }
+    virtual size_t EstimateStateTransferBytes(const IBackendSession& session) const {
+        (void)session;
+        throw std::runtime_error("Backend does not support state transfer");
+    }
+    virtual size_t ExportSessionState(
+        Context& ctx,
+        IBackendSession& session,
+        void* dst,
+        size_t capacity) {
+        (void)ctx;
+        (void)session;
+        (void)dst;
+        (void)capacity;
+        throw std::runtime_error("Backend does not support state transfer");
+    }
+    virtual void PatchExportedStateHeader(
+        void* dst,
+        size_t totalBytes,
+        uint32_t extraFlags,
+        uint64_t draftBytes) const {
+        (void)dst;
+        (void)totalBytes;
+        (void)extraFlags;
+        (void)draftBytes;
+    }
+    virtual void ImportSessionState(
+        Context& ctx,
+        IBackendSession& session,
+        const void* src,
+        size_t size,
+        size_t* outBaseConsumed,
+        uint32_t* outHeaderFlags,
+        uint64_t* outDraftBytes) {
+        (void)ctx;
+        (void)session;
+        (void)src;
+        (void)size;
+        (void)outBaseConsumed;
+        (void)outHeaderFlags;
+        (void)outDraftBytes;
+        throw std::runtime_error("Backend does not support state transfer");
+    }
+};
+
 // Opaque per-session speculative state (e.g. MTP / DFlash2 state).
 class ISpeculativeSessionState {
 public:
@@ -585,50 +678,6 @@ public:
 
     virtual bool SuspendSession(Context& ctx, IBackendSession& session) = 0;
     virtual void ResumeSession(Context& ctx, IBackendSession& session) = 0;
-
-    virtual bool SupportsStateTransfer() const noexcept { return false; }
-    virtual size_t EstimateStateTransferBytes(const IBackendSession& session) const {
-        (void)session;
-        throw std::runtime_error("Backend does not support PD state transfer");
-    }
-    virtual size_t ExportSessionState(
-        Context& ctx,
-        IBackendSession& session,
-        void* dst,
-        size_t capacity) {
-        (void)ctx;
-        (void)session;
-        (void)dst;
-        (void)capacity;
-        throw std::runtime_error("Backend does not support PD state transfer");
-    }
-    virtual void PatchExportedStateHeader(
-        void* dst,
-        size_t totalBytes,
-        uint32_t extraFlags,
-        uint64_t draftBytes) const {
-        (void)dst;
-        (void)totalBytes;
-        (void)extraFlags;
-        (void)draftBytes;
-    }
-    virtual void ImportSessionState(
-        Context& ctx,
-        IBackendSession& session,
-        const void* src,
-        size_t size,
-        size_t* outBaseConsumed,
-        uint32_t* outHeaderFlags,
-        uint64_t* outDraftBytes) {
-        (void)ctx;
-        (void)session;
-        (void)src;
-        (void)size;
-        (void)outBaseConsumed;
-        (void)outHeaderFlags;
-        (void)outDraftBytes;
-        throw std::runtime_error("Backend does not support PD state transfer");
-    }
 };
 
 // 5. Vision encoder ownership & per-session multimodal injection capability.

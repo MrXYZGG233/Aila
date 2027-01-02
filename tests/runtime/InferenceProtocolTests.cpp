@@ -481,6 +481,8 @@ void TestModelCapabilities() {
     current.emplace_back("vision_images_16_v1");
     current.emplace_back("qwen3_bf16_bf16_kv");
     current.emplace_back("session_state_transfer_v1");
+    current.emplace_back("session_turn_checkpoint_v1");
+    current.emplace_back("session_kv_shift_v1");
     current.emplace_back("muse_glimmer_mlx4_bf16_kv");
     current.emplace_back("muse_glimmer_nf4_bf16_kv");
     current.emplace_back("mistral_large5_mxfp4_bf16_kv");
@@ -1495,6 +1497,32 @@ void TestStateTransferExtension() {
     const auto caps = wire::supported_capabilities();
     Expect(std::find(caps.begin(), caps.end(), "session_state_transfer_v1") != caps.end(),
            "supported_capabilities must advertise session_state_transfer_v1");
+    Expect(std::find(caps.begin(), caps.end(), "session_turn_checkpoint_v1") != caps.end() &&
+               std::find(caps.begin(), caps.end(), "session_kv_shift_v1") != caps.end(),
+           "supported_capabilities must advertise turn checkpoint and KV shift");
+
+    {
+        auto checkpointCmd = Command(wire::Method::SessionCheckpoint);
+        checkpointCmd.sessionId = 13;
+        Frame cpFrame;
+        wire::Command cpParsed;
+        Success(wire::make_command(checkpointCmd, cpFrame, error), error);
+        Success(wire::parse_command(cpFrame, cpParsed, error), error);
+        Expect(cpParsed.sessionId == 13, "session.checkpoint command round-trip mismatch");
+
+        auto shiftCmd = Command(wire::Method::SessionKvShift);
+        shiftCmd.sessionId = 14;
+        shiftCmd.kvSrcStart = 20;
+        shiftCmd.kvCount = 8;
+        shiftCmd.kvDstStart = 12;
+        Success(wire::make_command(shiftCmd, cpFrame, error), error);
+        Success(wire::parse_command(cpFrame, cpParsed, error), error);
+        Expect(cpParsed.sessionId == 14 && cpParsed.kvSrcStart == 20 &&
+                   cpParsed.kvCount == 8 && cpParsed.kvDstStart == 12,
+               "session.kv_shift command round-trip mismatch");
+        shiftCmd.kvCount = 0;
+        Expect(!wire::make_command(shiftCmd, cpFrame, error), "Zero KV shift count accepted");
+    }
 
     auto expCmd = Command(wire::Method::SessionExportState);
     expCmd.sessionId = 11;

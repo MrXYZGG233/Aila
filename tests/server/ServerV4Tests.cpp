@@ -3286,6 +3286,36 @@ void TestSmartCachePolicyAndPersistence() {
         Expect(!cache.FindFullPrefixMatch("model-fp", std::vector<int32_t>(12, 5), {}, 4),
                "restored Smart Cache entry must be taken exactly once");
     }
+    // 1b. Preserving lookup for slot attach: entry survives multiple readers,
+    // and HasFullPrefixEntry reflects coverage before consumption.
+    {
+        SmartCacheConfig cfg;
+        cfg.ramBytes = 4096;
+        cfg.diskBytes = 0;
+        cfg.minTokens = 4;
+        cfg.protectTokens = 100;
+        SessionCache cache(cfg);
+        auto bytes = std::make_shared<std::vector<uint8_t>>(100, 0xCD);
+        const std::vector<int32_t> tokens(10, 7);
+        const uint64_t id = cache.Store("model-fp", tokens, {}, bytes);
+        Expect(id != 0, "slot-attach preserve test entry must store");
+        Expect(cache.HasFullPrefixEntry("model-fp", tokens),
+               "HasFullPrefixEntry must see stored entry");
+        auto first = cache.FindBestPrefixMatchPreserving(
+            "model-fp", std::vector<int32_t>(12, 7), {}, 4);
+        auto second = cache.FindBestPrefixMatchPreserving(
+            "model-fp", std::vector<int32_t>(12, 7), {}, 4);
+        Expect(first && second && first->bytes && second->bytes &&
+                   first->tokens == tokens && second->tokens == tokens,
+               "preserving lookup must allow repeated slot attachment");
+        auto consumed = cache.FindFullPrefixMatch(
+            "model-fp", std::vector<int32_t>(12, 7), {}, 4);
+        Expect(consumed && consumed->tokens == tokens,
+               "normal lookup must still consume the preserved entry");
+        Expect(!cache.FindFullPrefixMatch(
+                   "model-fp", std::vector<int32_t>(12, 7), {}, 4),
+               "consumed entry must not remain after normal restore");
+    }
     // 2. Admission control: short side requests must not evict a long conversation.
     {
         SmartCacheConfig cfg;
@@ -3484,6 +3514,15 @@ void TestWorkerPoolSmartCacheSpillRestore() {
     const auto stats = pool.SmartCacheStatsSnapshot();
     Expect(stats.spillsStored == 1 && stats.ramEntries == 1 && stats.ramBytes == 256,
            "Smart Cache RAM tier must record the spilled state");
+    Expect(pool.HasCachedStateForTokens(acquired.workerIndex, cachedTokens),
+           "WorkerPool::HasCachedStateForTokens must see spilled attach state");
+    auto preservedA = pool.FindAndTakeCachedState(acquired.workerIndex,
+                                                  std::vector<int32_t>(12, 42), {}, 0, true);
+    auto preservedB = pool.FindAndTakeCachedState(acquired.workerIndex,
+                                                  std::vector<int32_t>(12, 42), {}, 0, true);
+    Expect(preservedA && preservedB && preservedA->tokens.size() == 8 &&
+               preservedB->tokens.size() == 8,
+           "preserving FindAndTakeCachedState must support repeated slot attach");
     pool.FlushSmartCacheForTest();
     Expect(pool.SmartCacheStatsSnapshot().diskEntries == 1,
            "long Smart Cache entry must also be persisted to disk");

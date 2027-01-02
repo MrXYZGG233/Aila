@@ -59,7 +59,7 @@ public:
     void OnSessionTruncate(Context&, ISpeculativeSessionState&, int) override {}
     void OnSessionDestroy(uint64_t, ISpeculativeSessionState*) noexcept override {}
     bool BeginForwardHook(Context&, IBackendSession&, ISpeculativeSessionState&,
-                          const int*, int, int, bool, bool) override {
+                          const int*, int, int, bool, bool, int) override {
         return false;
     }
     void EndForwardHook() noexcept override {}
@@ -141,6 +141,8 @@ void test_default_capability_accessors_return_null() {
     expect(cbackend.AsBatchDecodeCapability() == nullptr, "const default AsBatchDecodeCapability must be null");
     expect(backend.AsSpeculativeCapability() == nullptr, "default AsSpeculativeCapability must be null");
     expect(cbackend.AsSpeculativeCapability() == nullptr, "const default AsSpeculativeCapability must be null");
+    expect(backend.AsSessionReuseCapability() == nullptr, "default AsSessionReuseCapability must be null");
+    expect(cbackend.AsSessionReuseCapability() == nullptr, "const default AsSessionReuseCapability must be null");
     expect(backend.AsResidencyCapability() == nullptr, "default AsResidencyCapability must be null");
     expect(cbackend.AsResidencyCapability() == nullptr, "const default AsResidencyCapability must be null");
     expect(backend.AsVisionCapability() == nullptr, "default AsVisionCapability must be null");

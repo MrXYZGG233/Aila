@@ -244,7 +244,8 @@ std::optional<SmartCacheMatch> WorkerPool::FindAndTakeCachedState(
     size_t workerIndex,
     const std::vector<int32_t>& prompt,
     const std::vector<VisionTokenSpan>& promptSpans,
-    size_t minTokens) {
+    size_t minTokens,
+    bool preserve) {
     std::string fingerprint;
     bool supports = false;
     {
@@ -254,7 +255,34 @@ std::optional<SmartCacheMatch> WorkerPool::FindAndTakeCachedState(
         fingerprint = workers_[workerIndex].modelFingerprint;
     }
     if (!supports || prompt.empty()) return std::nullopt;
+    if (preserve) {
+        return smartCache_.FindBestPrefixMatchPreserving(fingerprint, prompt, promptSpans, minTokens);
+    }
     return smartCache_.FindBestPrefixMatch(fingerprint, prompt, promptSpans, minTokens);
+}
+
+bool WorkerPool::HasCachedStateForTokens(size_t workerIndex,
+                                         const std::vector<int32_t>& tokens) const {
+    std::string fingerprint;
+    bool supports = false;
+    {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        if (workerIndex >= workers_.size()) return false;
+        supports = workers_[workerIndex].supportsStateTransfer;
+        fingerprint = workers_[workerIndex].modelFingerprint;
+    }
+    if (!supports || tokens.empty()) return false;
+    return smartCache_.HasFullPrefixEntry(fingerprint, tokens);
+}
+
+bool WorkerPool::WorkerSupportsTurnCheckpoint(size_t workerIndex) const {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    return workerIndex < workers_.size() && workers_[workerIndex].supportsTurnCheckpoint;
+}
+
+bool WorkerPool::WorkerSupportsKvShift(size_t workerIndex) const {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    return workerIndex < workers_.size() && workers_[workerIndex].supportsKvShift;
 }
 
 void WorkerPool::ReinsertCachedState(const SmartCacheMatch& match) {
@@ -468,6 +496,10 @@ WorkerPool::PublishSummary WorkerPool::SetWorkers(std::vector<LlmWorkerInstance>
                 summary.hasVision = (i == 0) ? wVision : (summary.hasVision && wVision);
                 workers_[i].supportsStateTransfer =
                     std::find(caps.begin(), caps.end(), "state_transfer_v1") != caps.end();
+                workers_[i].supportsTurnCheckpoint =
+                    std::find(caps.begin(), caps.end(), "session_turn_checkpoint_v1") != caps.end();
+                workers_[i].supportsKvShift =
+                    std::find(caps.begin(), caps.end(), "session_kv_shift_v1") != caps.end();
                 std::string fingerprint = smartCacheModelKey_;
                 fingerprint += "|caps=";
                 for (const auto& cap : caps) {

@@ -242,6 +242,7 @@ public:
           sessionCap(model->backend ? model->backend->AsSessionCapability() : nullptr),
           batchCap(model->backend ? model->backend->AsBatchDecodeCapability() : nullptr),
           specCap(model->backend ? model->backend->AsSpeculativeCapability() : nullptr),
+          reuseCap(model->backend ? model->backend->AsSessionReuseCapability() : nullptr),
           residencyCap(model->backend ? model->backend->AsResidencyCapability() : nullptr),
           visionCap(model->backend ? model->backend->AsVisionCapability() : nullptr),
           ppCap(model->backend ? model->backend->AsPipelineParallelCapability() : nullptr) {}
@@ -423,17 +424,61 @@ public:
         model->device->CheckUsable();
     }
 
+    bool SupportsTurnCheckpoint() const noexcept override {
+        return reuseCap != nullptr && reuseCap->ReuseTraits().supports_turn_checkpoint;
+    }
+    bool CaptureTurnCheckpoint() override {
+        if (!reuseCap || !reuseCap->ReuseTraits().supports_turn_checkpoint) return false;
+        auto& device = *model->device;
+        DeviceState::LifecycleLock lock(device);
+        device.CheckUsable();
+        ExecutionScope stage(device.trace.get(), ExecutionStage::SessionTruncate, TraceFields());
+        bool captured = false;
+        SyncPendingAuxL0();
+        MutateCache([&] {
+            if (cache->CurrentLength() > 0) EnsureGpuResidentAndEvictIdlePeersLocked();
+            captured = reuseCap->CaptureTurnCheckpoint(device.context, *cache);
+        });
+        stage.Complete();
+        device.CheckUsable();
+        return captured;
+    }
+    bool SupportsKvShift() const noexcept override {
+        return reuseCap != nullptr && reuseCap->ReuseTraits().supports_kv_position_shift &&
+               cache && reuseCap->SupportsKvPositionShift(*cache);
+    }
+    bool ShiftKvRange(int srcStart, int count, int dstStart) override {
+        if (!reuseCap || !reuseCap->ReuseTraits().supports_kv_position_shift) {
+            throw Error(ErrorCode::UnsupportedModel, "Model does not support KV position shift");
+        }
+        auto& device = *model->device;
+        DeviceState::LifecycleLock lock(device);
+        device.CheckUsable();
+        ExecutionScope stage(device.trace.get(), ExecutionStage::SessionTruncate, TraceFields());
+        bool shifted = false;
+        SyncPendingAuxL0();
+        MutateCache([&] {
+            shifted = reuseCap->ShiftKvRange(device.context, *cache, srcStart, count, dstStart);
+        });
+        if (shifted && specCap && specState) {
+            specCap->OnSessionTruncate(device.context, *specState, cache->CurrentLength());
+        }
+        stage.Complete();
+        device.CheckUsable();
+        return shifted;
+    }
+
     bool SupportsStateTransfer() const noexcept override {
-        return residencyCap != nullptr && residencyCap->SupportsStateTransfer();
+        return reuseCap != nullptr && reuseCap->SupportsStateTransfer();
     }
 
     size_t EstimateStateTransferBytes() const override {
-        if (!residencyCap || !residencyCap->SupportsStateTransfer()) {
-            throw Error(ErrorCode::UnsupportedModel, "Model does not support PD state transfer");
+        if (!reuseCap || !reuseCap->SupportsStateTransfer()) {
+            throw Error(ErrorCode::UnsupportedModel, "Model does not support state transfer");
         }
         DeviceState::LifecycleLock lock(*model->device);
         model->device->CheckUsable();
-        size_t total = residencyCap->EstimateStateTransferBytes(*cache);
+        size_t total = reuseCap->EstimateStateTransferBytes(*cache);
         if (cache->CurrentLength() > 0 && specCap && specState) {
             total = aila::memory::checked_memory_sum(
                 total, specCap->EstimatePdDraftBytes(*cache, *specState));
@@ -442,8 +487,8 @@ public:
     }
 
     size_t ExportState(void* dst, size_t capacity) override {
-        if (!residencyCap || !residencyCap->SupportsStateTransfer()) {
-            throw Error(ErrorCode::UnsupportedModel, "Model does not support PD state transfer");
+        if (!reuseCap || !reuseCap->SupportsStateTransfer()) {
+            throw Error(ErrorCode::UnsupportedModel, "Model does not support state transfer");
         }
         auto& device = *model->device;
         DeviceState::LifecycleLock lock(device);
@@ -451,7 +496,7 @@ public:
         SyncPendingAuxL0();
         try {
             EnsureGpuResidentAndEvictIdlePeersLocked();
-            size_t written = residencyCap->ExportSessionState(device.context, *cache, dst, capacity);
+            size_t written = reuseCap->ExportSessionState(device.context, *cache, dst, capacity);
             const int curLen = cache->CurrentLength();
             if (curLen > 0 && dst && written < capacity && specCap && specState) {
                 uint8_t* tailDst = static_cast<uint8_t*>(dst) + written;
@@ -461,7 +506,7 @@ public:
                     device.context, *cache, *specState, tailDst, tailCap, &draftFlag);
                 if (draftWritten > 0) {
                     written += draftWritten;
-                    residencyCap->PatchExportedStateHeader(dst, written, draftFlag, draftWritten);
+                    reuseCap->PatchExportedStateHeader(dst, written, draftFlag, draftWritten);
                 }
             }
             device.context.synchronize();
@@ -483,8 +528,8 @@ public:
     }
 
     void ImportState(const void* src, size_t size) override {
-        if (!residencyCap || !residencyCap->SupportsStateTransfer()) {
-            throw Error(ErrorCode::UnsupportedModel, "Model does not support PD state transfer");
+        if (!reuseCap || !reuseCap->SupportsStateTransfer()) {
+            throw Error(ErrorCode::UnsupportedModel, "Model does not support state transfer");
         }
         auto& device = *model->device;
         DeviceState::LifecycleLock lock(device);
@@ -497,7 +542,7 @@ public:
             size_t baseConsumed = 0;
             uint32_t hdrFlags = 0;
             uint64_t hdrDraftBytes = 0;
-            residencyCap->ImportSessionState(
+            reuseCap->ImportSessionState(
                 device.context, *cache, src, size, &baseConsumed, &hdrFlags, &hdrDraftBytes);
             const int importedLen = cache->CurrentLength();
             const uint8_t* tailSrc = (src && baseConsumed < size)
@@ -1724,6 +1769,7 @@ private:
     ISessionCapability* sessionCap = nullptr;
     IBatchDecodeCapability* batchCap = nullptr;
     ISpeculativeCapability* specCap = nullptr;
+    ISessionReuseCapability* reuseCap = nullptr;
     IResidencyCapability* residencyCap = nullptr;
     IVisionCapability* visionCap = nullptr;
     IPipelineParallelCapability* ppCap = nullptr;
@@ -2204,8 +2250,18 @@ int LoadedModel::VocabSize() const noexcept { return state->vocabSize; }
 int LoadedModel::MaxSequenceLength() const noexcept { return state->options.maxSequenceLength; }
 bool LoadedModel::SupportsStateTransfer() const noexcept {
     if (!state || !state->backend) return false;
-    auto* residencyCap = state->backend->AsResidencyCapability();
-    return residencyCap != nullptr && residencyCap->SupportsStateTransfer();
+    auto* reuseCap = state->backend->AsSessionReuseCapability();
+    return reuseCap != nullptr && reuseCap->SupportsStateTransfer();
+}
+bool LoadedModel::SupportsTurnCheckpoint() const noexcept {
+    if (!state || !state->backend) return false;
+    auto* reuseCap = state->backend->AsSessionReuseCapability();
+    return reuseCap != nullptr && reuseCap->ReuseTraits().supports_turn_checkpoint;
+}
+bool LoadedModel::SupportsKvShift() const noexcept {
+    if (!state || !state->backend) return false;
+    auto* reuseCap = state->backend->AsSessionReuseCapability();
+    return reuseCap != nullptr && reuseCap->ReuseTraits().supports_kv_position_shift;
 }
 bool LoadedModel::VisionEnabled() const noexcept {
     const auto* vis = state->backend ? state->backend->AsVisionCapability() : nullptr;

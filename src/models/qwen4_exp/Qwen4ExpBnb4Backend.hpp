@@ -275,6 +275,7 @@ struct Qwen4ExpBuffers {
 
 class Qwen4ExpBnb4Backend : public IModelBackend,
                             public ISessionCapability,
+                            public ISessionReuseCapability,
                             public IBatchDecodeCapability,
                             public IResidencyCapability,
                             public IVisionCapability,
@@ -538,6 +539,8 @@ public:
     // Capability accessors
     ISessionCapability* AsSessionCapability() noexcept override { return this; }
     const ISessionCapability* AsSessionCapability() const noexcept override { return this; }
+    ISessionReuseCapability* AsSessionReuseCapability() noexcept override { return this; }
+    const ISessionReuseCapability* AsSessionReuseCapability() const noexcept override { return this; }
     IBatchDecodeCapability* AsBatchDecodeCapability() noexcept override { return this; }
     const IBatchDecodeCapability* AsBatchDecodeCapability() const noexcept override { return this; }
     IResidencyCapability* AsResidencyCapability() noexcept override { return this; }
@@ -623,6 +626,17 @@ public:
     void ResumeSession(Context& ctx, IBackendSession& session) override {
         ResumeSession(ctx, static_cast<Session&>(session));
     }
+    // ISessionReuseCapability
+    SessionReuseTraits ReuseTraits() const noexcept override {
+        SessionReuseTraits traits;
+        const bool can_transfer = !is_pipeline_stage();
+        traits.truncate_mode = SessionTruncateMode::Checkpoint;
+        traits.checkpoint_stride = 64;
+        traits.supports_turn_checkpoint = true;
+        traits.supports_state_transfer = can_transfer;
+        return traits;
+    }
+    bool CaptureTurnCheckpoint(Context& ctx, IBackendSession& session) override;
     bool SupportsStateTransfer() const noexcept override { return !is_pipeline_stage(); }
     size_t EstimateStateTransferBytes(const IBackendSession& session) const override {
         return EstimateStateTransferBytes(static_cast<const Session&>(session));

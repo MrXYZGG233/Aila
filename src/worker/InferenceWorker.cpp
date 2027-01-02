@@ -706,6 +706,12 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                     if (record->model->SupportsStateTransfer()) {
                         response.model.capabilities.emplace_back("state_transfer_v1");
                     }
+                    if (record->model->SupportsTurnCheckpoint()) {
+                        response.model.capabilities.emplace_back("session_turn_checkpoint_v1");
+                    }
+                    if (record->model->SupportsKvShift()) {
+                        response.model.capabilities.emplace_back("session_kv_shift_v1");
+                    }
                     self->SendResponse(std::move(response), input);
                 });
             });
@@ -778,13 +784,31 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
         auto self = shared_from_this();
         record->contextPending = true;
         try {
-            Lifecycle([self, input, record, method = command.method, length = command.contextLength] {
+            Lifecycle([self, input, record, method = command.method, length = command.contextLength,
+                       kvSrc = command.kvSrcStart, kvCount = command.kvCount,
+                       kvDst = command.kvDstStart] {
                 std::exception_ptr failure;
                 uint32_t restored = 0;
                 try {
                     self->RequireReady();
-                    if (method == wire::Method::SessionReset) record->session->Reset();
-                    else restored = static_cast<uint32_t>(record->session->Truncate(static_cast<int>(length)));
+                    if (method == wire::Method::SessionReset) {
+                        record->session->Reset();
+                    } else if (method == wire::Method::SessionTruncate) {
+                        restored = static_cast<uint32_t>(
+                            record->session->Truncate(static_cast<int>(length)));
+                    } else if (method == wire::Method::SessionCheckpoint) {
+                        (void)record->session->CaptureTurnCheckpoint();
+                        restored = static_cast<uint32_t>(record->session->ContextLength());
+                    } else {
+                        const bool shifted = record->session->ShiftKvRange(
+                            static_cast<int>(kvSrc), static_cast<int>(kvCount),
+                            static_cast<int>(kvDst));
+                        if (!shifted) {
+                            throw core::Error(core::ErrorCode::InvalidArgument,
+                                              "Session KV position shift is not supported by this state");
+                        }
+                        restored = static_cast<uint32_t>(record->session->ContextLength());
+                    }
                     self->CheckLifecycleFault();
                     self->RequireReady();
                 } catch (...) {
@@ -1488,7 +1512,9 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                     SendResponse(std::move(response), input); break;
                 }
                 case wire::Method::SessionReset:
-                case wire::Method::SessionTruncate: ChangeContext(input, command); break;
+                case wire::Method::SessionTruncate:
+                case wire::Method::SessionCheckpoint:
+                case wire::Method::SessionKvShift: ChangeContext(input, command); break;
                 case wire::Method::SessionVisionEncode: VisionEncode(input, std::move(command)); break;
                 case wire::Method::SessionVisionApply: VisionApply(input, std::move(command)); break;
                 case wire::Method::SessionExportState: ExportState(input, std::move(command)); break;

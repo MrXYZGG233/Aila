@@ -258,6 +258,9 @@ public:
 
     WorkerPool& Pool() noexcept { return workerPool_; }
     const WorkerPool& Pool() const noexcept { return workerPool_; }
+    bool SlotAttachEnabled() const noexcept { return slotAttach_; }
+    bool TurnCheckpointEnabled() const noexcept { return turnCheckpoint_; }
+    int CacheReuseMinChunk() const noexcept { return cacheReuseMinChunk_; }
     ServerTelemetryCollector& Telemetry() noexcept { return telemetry_; }
     const ServerTelemetryCollector& Telemetry() const noexcept { return telemetry_; }
     MediaJobTracker& MediaJobs() noexcept { return mediaJobs_; }
@@ -370,6 +373,9 @@ private:
 
     mutable std::mutex configMutex_;
     ServerOptions options_;
+    bool slotAttach_ = false;
+    bool turnCheckpoint_ = false;
+    int cacheReuseMinChunk_ = 0;
     ChatSettings chat_;
     std::shared_ptr<const ConfigSnapshot> configSnapshot_;
     PlannedModalities plannedModalities_;

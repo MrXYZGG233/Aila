@@ -121,6 +121,18 @@ public:
         const std::vector<VisionTokenSpan>& promptSpans,
         size_t minTokens);
 
+    // Same lookup, but leaves the entry in the cache so multiple slots/requests
+    // can attach to the same shared prefix snapshot (copy-on-restore).
+    std::optional<SmartCacheMatch> FindBestPrefixMatchPreserving(
+        const std::string& fingerprint,
+        const std::vector<int32_t>& prompt,
+        const std::vector<VisionTokenSpan>& promptSpans,
+        size_t minTokens);
+
+    // True when a cached entry already covers `tokens` as a prefix.
+    bool HasFullPrefixEntry(const std::string& fingerprint,
+                            const std::vector<int32_t>& tokens) const;
+
     // Removes an entry (and its disk file) by id. Returns true if removed.
     bool Erase(uint64_t id);
 
@@ -184,13 +196,15 @@ private:
     void EraseEntryLocked(std::unordered_map<uint64_t, Entry>::iterator it,
                           std::vector<std::filesystem::path>& filesToDelete);
     void RemoveDiskCopyLocked(Entry& entry, std::vector<std::filesystem::path>& filesToDelete);
-    std::optional<SmartCacheMatch> LoadDiskEntry(uint64_t id, const std::filesystem::path& path);
+    std::optional<SmartCacheMatch> LoadDiskEntry(uint64_t id, const std::filesystem::path& path,
+                                                 bool keepDiskFile = false);
     std::optional<SmartCacheMatch> FindMatch(
         const std::string& fingerprint,
         const std::vector<int32_t>& prompt,
         const std::vector<VisionTokenSpan>& promptSpans,
         size_t minTokens,
-        bool allowPartial);
+        bool allowPartial,
+        bool preserve);
     void CleanupExpiredLocked(uint64_t nowMs,
                               std::vector<std::filesystem::path>& filesToDelete);
     size_t QueueLimitBytes() const noexcept;

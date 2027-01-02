@@ -17,7 +17,7 @@ On launch, host and worker validate protocol version, build identity (`build_inf
 - **Execution, limits & telemetry**: `continuous_batching_v1`, `allocation_limits_v1`, `runtime_memory_v1`, `engine_telemetry_v1`, `extended_context_v1`, `extended_generation_v1`, `extended_generation_v2`, `extended_sessions_v1`, `host_sampling_v1`.
 - **Reasoning & multimodal**: `thinking_budget_v1`, `thinking_budget_close_once_v1`, `vision_chat_v1`, `vision_images_16_v1` (raises per-request vision image cap from 8 to 16).
 - **Model backends**: `qwen3_nf4_bf16_kv`, `qwen3_bf16_bf16_kv`, `qwen35_nf4_bf16_kv`, `qwen35_bf16_bf16_kv`, `qwen4exp_nf4_bf16_kv`, `qwen4exp_nf4_int8_kv`, `muse_glimmer_mlx4_bf16_kv`, `muse_glimmer_nf4_bf16_kv`, `mistral_large5_mxfp4_bf16_kv`, `dory2_bf16_bf16_kv`, `dory2_mlx_bf16_kv`.
-- **PD & compatibility**: `prefill_only_v1`, `session_state_transfer_v1`, `legacy_prefill_logits_v1`.
+- **PD & compatibility**: `prefill_only_v1`, `session_state_transfer_v1`, `session_turn_checkpoint_v1`, `session_kv_shift_v1`, `legacy_prefill_logits_v1`.
 
 Optional capabilities leave the wire shape unchanged when unused. If a client requests a capability absent on an older worker, it rejects the request locally before sending.
 
@@ -27,7 +27,7 @@ Optional capabilities leave the wire shape unchanged when unused. If a client re
 - Object ownership is strictly scoped to handle IDs (sessions, requests, epochs). A request completes only once its terminal frame (`completed`, `cancelled`, or `failed`) is emitted.
 - Wire methods (`MethodNames`):
   - **Worker & model**: `worker.configure`, `worker.query`, `worker.set_log_level`, `worker.memory_query`, `worker.shutdown`, `model.load`, `handle.release`.
-  - **Session**: `session.create`, `session.query`, `session.reset`, `session.truncate`, `session.vision_encode`, `session.vision_apply`, `session.export_state`, `session.import_state`, `session.release_transfer`.
+  - **Session**: `session.create`, `session.query`, `session.reset`, `session.truncate`, `session.checkpoint`, `session.kv_shift`, `session.vision_encode`, `session.vision_apply`, `session.export_state`, `session.import_state`, `session.release_transfer`.
   - **Request**: `request.submit` (supports optional `thinkingBudget` and `toolCallGuard` fields), `request.cancel`, `request.query`, `request.ack`.
 
 ## 4. Flow Control & Backpressure

@@ -26,6 +26,8 @@ public:
     }
     bool VisionEnabled() const noexcept override { return model->VisionEnabled(); }
     bool SupportsStateTransfer() const noexcept override { return model->SupportsStateTransfer(); }
+    bool SupportsTurnCheckpoint() const noexcept override { return model->SupportsTurnCheckpoint(); }
+    bool SupportsKvShift() const noexcept override { return model->SupportsKvShift(); }
     std::optional<ipc::v2::ModelMemoryInfo> MemoryInfo() const override { return memory; }
 
 private:

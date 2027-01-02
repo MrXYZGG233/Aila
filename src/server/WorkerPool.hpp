@@ -105,6 +105,8 @@ struct LlmWorkerInstance {
     uint64_t prefixHits = 0;
     uint64_t cachedPromptTokens = 0;
     bool supportsStateTransfer = false;
+    bool supportsTurnCheckpoint = false;
+    bool supportsKvShift = false;
     std::string modelFingerprint;
     std::optional<ipc::v2::RuntimeMemoryInfo> memoryInfo;
     const char* memoryError = nullptr;
@@ -236,6 +238,8 @@ public:
 
     // Smart Cache: host-RAM + disk session state cache behind the GPU slots.
     void ConfigureSmartCache(SmartCacheConfig config, std::string modelKey = {});
+    void ConfigureSlotAttach(bool enabled) noexcept { slotAttach_.store(enabled, std::memory_order_relaxed); }
+    bool SlotAttachEnabled() const noexcept { return slotAttach_.load(std::memory_order_relaxed); }
     SmartCacheConfig SmartCacheConfigSnapshot() const;
     SmartCacheStats SmartCacheStatsSnapshot() const;
     void FlushSmartCache() { smartCache_.FlushDisk(); }
@@ -248,11 +252,18 @@ public:
                            const std::vector<VisionTokenSpan>& imageSpans,
                            std::chrono::milliseconds timeout);
     // Finds and takes the best complete-prefix Smart Cache entry for the prompt.
+    // preserve=true (slot attach) keeps the entry so multiple slots/requests can
+    // attach to the same shared prefix snapshot.
     std::optional<SmartCacheMatch> FindAndTakeCachedState(
         size_t workerIndex,
         const std::vector<int32_t>& prompt,
         const std::vector<VisionTokenSpan>& promptSpans,
-        size_t minTokens = 0);
+        size_t minTokens = 0,
+        bool preserve = false);
+    bool HasCachedStateForTokens(size_t workerIndex,
+                                 const std::vector<int32_t>& tokens) const;
+    bool WorkerSupportsTurnCheckpoint(size_t workerIndex) const;
+    bool WorkerSupportsKvShift(size_t workerIndex) const;
     // Restores a Smart Cache payload into an idle session via ImportState.
     bool RestoreSessionState(const std::shared_ptr<runtime::InferenceSession>& session,
                              const SmartCacheMatch& match,
@@ -327,6 +338,7 @@ private:
     std::vector<LlmWorkerInstance> workers_;
     bool reuseSessions_ = true;
     bool pdMode_ = false;
+    std::atomic<bool> slotAttach_{false};
     std::atomic<bool> stopping_{false};
     bool shutdownCompleted_ = false;
     size_t rrCursor_ = 0;

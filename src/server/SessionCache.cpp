@@ -751,7 +751,8 @@ void SessionCache::ScanDiskLocked(std::vector<std::filesystem::path>& filesToDel
 }
 
 std::optional<SmartCacheMatch> SessionCache::LoadDiskEntry(uint64_t id,
-                                                           const std::filesystem::path& path) {
+                                                           const std::filesystem::path& path,
+                                                           bool keepDiskFile) {
     std::string fingerprint;
     std::vector<int32_t> tokens;
     std::vector<VisionTokenSpan> spans;
@@ -781,7 +782,7 @@ std::optional<SmartCacheMatch> SessionCache::LoadDiskEntry(uint64_t id,
         ++stats_.checksumFailures;
         return std::nullopt;
     }
-    {
+    if (!keepDiskFile) {
         std::error_code ec;
         std::filesystem::remove(path, ec);
     }
@@ -805,7 +806,8 @@ std::optional<SmartCacheMatch> SessionCache::FindMatch(
     const std::vector<int32_t>& prompt,
     const std::vector<VisionTokenSpan>& promptSpans,
     size_t minTokens,
-    bool allowPartial) {
+    bool allowPartial,
+    bool preserve) {
     if (prompt.empty()) return std::nullopt;
     Entry chosen;
     bool haveChosen = false;
@@ -884,14 +886,22 @@ std::optional<SmartCacheMatch> SessionCache::FindMatch(
             DeleteFiles(filesToDelete);
             return std::nullopt;
         }
-        chosen = std::move(it->second);
-        entries_.erase(it);
-        if (chosen.ramBytes) ramBytesUsed_ -= chosen.payloadBytes;
-        if (chosen.onDisk) {
-            diskBytesUsed_ -= chosen.payloadBytes;
-            if (chosen.ramBytes && !chosen.diskPath.empty()) filesToDelete.push_back(chosen.diskPath);
+        if (preserve) {
+            Entry& entry = it->second;
+            entry.lastUsedSeq = ++useSeq_;
+            ++entry.hitCount;
+            RememberUseLocked(entry.contentKey);
+            chosen = entry;
+        } else {
+            chosen = std::move(it->second);
+            entries_.erase(it);
+            if (chosen.ramBytes) ramBytesUsed_ -= chosen.payloadBytes;
+            if (chosen.onDisk) {
+                diskBytesUsed_ -= chosen.payloadBytes;
+                if (chosen.ramBytes && !chosen.diskPath.empty()) filesToDelete.push_back(chosen.diskPath);
+            }
+            RememberUseLocked(chosen.contentKey);
         }
-        RememberUseLocked(chosen.contentKey);
         ++stats_.restoreHits;
         haveChosen = true;
     }
@@ -903,13 +913,13 @@ std::optional<SmartCacheMatch> SessionCache::FindMatch(
         match.fingerprint = std::move(chosen.fingerprint);
         match.tokens = std::move(chosen.tokens);
         match.imageSpans = std::move(chosen.imageSpans);
-        match.bytes = std::move(chosen.ramBytes);
+        match.bytes = preserve ? chosen.ramBytes : std::move(chosen.ramBytes);
         match.payloadBytes = chosen.payloadBytes;
         match.matchedPrefix = chosenMatched;
         match.fromDisk = false;
         return match;
     }
-    auto loaded = LoadDiskEntry(chosen.id, chosen.diskPath);
+    auto loaded = LoadDiskEntry(chosen.id, chosen.diskPath, /*keepDiskFile=*/preserve);
     if (!loaded) {
         std::lock_guard<std::mutex> lock(mutex_);
         ++stats_.restoreFailures;
@@ -925,7 +935,7 @@ std::optional<SmartCacheMatch> SessionCache::FindFullPrefixMatch(
     const std::vector<int32_t>& prompt,
     const std::vector<VisionTokenSpan>& promptSpans,
     size_t minTokens) {
-    return FindMatch(fingerprint, prompt, promptSpans, minTokens, false);
+    return FindMatch(fingerprint, prompt, promptSpans, minTokens, false, false);
 }
 
 std::optional<SmartCacheMatch> SessionCache::FindBestPrefixMatch(
@@ -933,7 +943,29 @@ std::optional<SmartCacheMatch> SessionCache::FindBestPrefixMatch(
     const std::vector<int32_t>& prompt,
     const std::vector<VisionTokenSpan>& promptSpans,
     size_t minTokens) {
-    return FindMatch(fingerprint, prompt, promptSpans, minTokens, true);
+    return FindMatch(fingerprint, prompt, promptSpans, minTokens, true, false);
+}
+
+std::optional<SmartCacheMatch> SessionCache::FindBestPrefixMatchPreserving(
+    const std::string& fingerprint,
+    const std::vector<int32_t>& prompt,
+    const std::vector<VisionTokenSpan>& promptSpans,
+    size_t minTokens) {
+    return FindMatch(fingerprint, prompt, promptSpans, minTokens, true, true);
+}
+
+bool SessionCache::HasFullPrefixEntry(const std::string& fingerprint,
+                                      const std::vector<int32_t>& tokens) const {
+    if (!config_.enabled || tokens.empty()) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& [id, entry] : entries_) {
+        (void)id;
+        if (entry.fingerprint != fingerprint) continue;
+        if (!entry.ramBytes && !entry.onDisk) continue;
+        if (entry.tokens.size() < tokens.size()) continue;
+        if (std::equal(tokens.begin(), tokens.end(), entry.tokens.begin())) return true;
+    }
+    return false;
 }
 
 bool SessionCache::Erase(uint64_t id) {

@@ -34,6 +34,7 @@ constexpr std::pair<Method, std::string_view> MethodNames[] = {
     {Method::RequestAck, "request.ack"}, {Method::HandleRelease, "handle.release"},
     {Method::WorkerShutdown, "worker.shutdown"},
     {Method::SessionReset, "session.reset"}, {Method::SessionTruncate, "session.truncate"},
+    {Method::SessionCheckpoint, "session.checkpoint"}, {Method::SessionKvShift, "session.kv_shift"},
     {Method::WorkerSetLogLevel, "worker.set_log_level"},
     {Method::WorkerMemoryQuery, "worker.memory_query"},
     {Method::SessionVisionEncode, "session.vision_encode"},
@@ -1219,6 +1220,8 @@ std::vector<std::string> supported_capabilities() {
     capabilities.emplace_back("vision_images_16_v1");
     capabilities.emplace_back("qwen3_bf16_bf16_kv");
     capabilities.emplace_back("session_state_transfer_v1");
+    capabilities.emplace_back("session_turn_checkpoint_v1");
+    capabilities.emplace_back("session_kv_shift_v1");
     capabilities.emplace_back("muse_glimmer_mlx4_bf16_kv");
     capabilities.emplace_back("muse_glimmer_nf4_bf16_kv");
     capabilities.emplace_back("mistral_large5_mxfp4_bf16_kv");
@@ -1747,6 +1750,7 @@ bool make_command(const Command& command, Frame& frame, ValidationError& error, 
             break;
         case Method::SessionQuery:
         case Method::SessionReset:
+        case Method::SessionCheckpoint:
             if (!PositiveId(command.sessionId)) return Fail(error, code, "Object IDs must be positive and cannot use the reserved maximum");
             json.U64("sessionId", command.sessionId);
             break;
@@ -1757,6 +1761,19 @@ bool make_command(const Command& command, Frame& frame, ValidationError& error, 
             }
             json.U64("sessionId", command.sessionId);
             json.U64("contextLength", command.contextLength);
+            break;
+        case Method::SessionKvShift:
+            if (!PositiveId(command.sessionId)) return Fail(error, code, "Object IDs must be positive and cannot use the reserved maximum");
+            if (command.kvCount == 0 ||
+                command.kvSrcStart > static_cast<uint32_t>((std::numeric_limits<int32_t>::max)()) ||
+                command.kvDstStart > static_cast<uint32_t>((std::numeric_limits<int32_t>::max)()) ||
+                command.kvCount > static_cast<uint32_t>((std::numeric_limits<int32_t>::max)())) {
+                return Fail(error, code, "Invalid KV shift range");
+            }
+            json.U64("sessionId", command.sessionId);
+            json.U64("srcStart", command.kvSrcStart);
+            json.U64("count", command.kvCount);
+            json.U64("dstStart", command.kvDstStart);
             break;
         case Method::SessionVisionEncode:
             if (!PositiveId(command.sessionId)) return Fail(error, code, "Object IDs must be positive and cannot use the reserved maximum");
@@ -1942,6 +1959,7 @@ bool parse_command(const Frame& frame, Command& command, ValidationError& error,
             break;
         case Method::SessionQuery:
         case Method::SessionReset:
+        case Method::SessionCheckpoint:
             if (!Fields(object, {"epoch", "sessionId"}, {}, error, code) || !Id(object, "sessionId", parsed.sessionId, error, code)) return false;
             break;
         case Method::SessionTruncate:
@@ -1950,6 +1968,19 @@ bool parse_command(const Frame& frame, Command& command, ValidationError& error,
                 !Unsigned(object, "contextLength", parsed.contextLength, error, code)) return false;
             if (parsed.contextLength > static_cast<uint32_t>((std::numeric_limits<int32_t>::max)()))
                 return Fail(error, code, "Truncate length exceeds int32 range");
+            break;
+        case Method::SessionKvShift:
+            if (!Fields(object, {"epoch", "sessionId", "srcStart", "count", "dstStart"}, {}, error, code) ||
+                !Id(object, "sessionId", parsed.sessionId, error, code) ||
+                !Unsigned(object, "srcStart", parsed.kvSrcStart, error, code) ||
+                !Unsigned(object, "count", parsed.kvCount, error, code) ||
+                !Unsigned(object, "dstStart", parsed.kvDstStart, error, code)) return false;
+            if (parsed.kvCount == 0 ||
+                parsed.kvSrcStart > static_cast<uint32_t>((std::numeric_limits<int32_t>::max)()) ||
+                parsed.kvDstStart > static_cast<uint32_t>((std::numeric_limits<int32_t>::max)()) ||
+                parsed.kvCount > static_cast<uint32_t>((std::numeric_limits<int32_t>::max)())) {
+                return Fail(error, code, "Invalid KV shift range");
+            }
             break;
         case Method::SessionVisionEncode: {
             if (!Fields(object, {"epoch", "sessionId", "imagePaths"}, {}, error, code) ||
@@ -3052,6 +3083,8 @@ bool make_response(const Response& response, Frame& frame, ValidationError& erro
             case Method::SessionQuery:
             case Method::SessionReset:
             case Method::SessionTruncate:
+            case Method::SessionCheckpoint:
+            case Method::SessionKvShift:
             case Method::SessionVisionApply:
             case Method::SessionImportState: {
                 if (!PositiveId(response.session.sessionId) || !PositiveId(response.session.modelId)) {
@@ -3075,7 +3108,8 @@ bool make_response(const Response& response, Frame& frame, ValidationError& erro
                     return Fail(error, code, "New, reset, or vision-applied sessions must have zero context length");
                 }
                 if ((response.method == Method::SessionReset || response.method == Method::SessionTruncate ||
-                     response.method == Method::SessionVisionApply || response.method == Method::SessionImportState) &&
+                     response.method == Method::SessionVisionApply || response.method == Method::SessionImportState ||
+                     response.method == Method::SessionCheckpoint || response.method == Method::SessionKvShift) &&
                     (response.session.busy || !response.session.contextLength)) {
                     return Fail(error, code, "A completed context operation requires an idle Session and actual context length");
                 }
@@ -3306,6 +3340,8 @@ bool parse_response(const Frame& frame, Response& response, ValidationError& err
             case Method::SessionQuery:
             case Method::SessionReset:
             case Method::SessionTruncate:
+            case Method::SessionCheckpoint:
+            case Method::SessionKvShift:
             case Method::SessionVisionApply:
             case Method::SessionImportState: {
                 if (parsed.method == Method::SessionCreate) {
@@ -3327,7 +3363,8 @@ bool parse_response(const Frame& frame, Response& response, ValidationError& err
                     return Fail(error, code, "New, reset, or vision-applied sessions must have zero context length");
                 }
                 if ((parsed.method == Method::SessionReset || parsed.method == Method::SessionTruncate ||
-                     parsed.method == Method::SessionVisionApply || parsed.method == Method::SessionImportState) &&
+                     parsed.method == Method::SessionVisionApply || parsed.method == Method::SessionImportState ||
+                     parsed.method == Method::SessionCheckpoint || parsed.method == Method::SessionKvShift) &&
                     (parsed.session.busy || !parsed.session.contextLength))
                     return Fail(error, code, "A completed context operation requires an idle Session and actual context length");
                 break;

@@ -872,6 +872,22 @@ void RequestRun::Execute() noexcept {
                         " ctx_len=" + (state.contextLength ? std::to_string(*state.contextLength) : std::string("-1")) +
                         " completed=" + std::to_string(completedTokens.size()));
                 }
+                if (keep && keepLen > 0 && boundWorkerIndex && service->TurnCheckpointEnabled() &&
+                    service->Pool().WorkerSupportsTurnCheckpoint(*boundWorkerIndex)) {
+                    try {
+                        const auto cp = session->CaptureTurnCheckpoint(std::chrono::milliseconds(5000));
+                        if (prefix_diag_enabled()) {
+                            AILA_LOG_WARN("[PfxDiag] turn_checkpoint keep_len=%zu ctx_len=%lld",
+                                keepLen,
+                                cp.contextLength ? static_cast<long long>(*cp.contextLength) : -1LL);
+                        }
+                    } catch (const std::exception& cpErr) {
+                        if (prefix_diag_enabled()) {
+                            AILA_LOG_WARN("[PfxDiag] turn_checkpoint failed keep_len=%zu: %s",
+                                keepLen, cpErr.what());
+                        }
+                    } catch (...) {}
+                }
                 if (keep && boundWorkerIndex) {
                     completedTokens.resize(keepLen);
                     CachedSession cs;
@@ -1098,21 +1114,79 @@ void RequestRun::Execute() noexcept {
                 }
             }
             auto alignSessionPrefix = [&](size_t cachedLen, size_t lcp, bool preservePendingVision,
-                                          std::chrono::milliseconds budget) {
+                                          std::chrono::milliseconds budget,
+                                          const std::vector<int32_t>* oldTokens = nullptr,
+                                          bool allowChunkReuse = false) {
                 lcpTokens = lcp;
-                if (lcp == 0) {
+                size_t effectiveLcp = lcp;
+                if (allowChunkReuse && service->CacheReuseMinChunk() > 0 && session && oldTokens &&
+                    !oldTokens->empty() && oldTokens->size() == cachedLen &&
+                    lcp < cachedLen && lcp < prepared.promptIds.size() &&
+                    boundWorkerIndex && service &&
+                    service->Pool().WorkerSupportsKvShift(*boundWorkerIndex)) {
+                    const size_t minChunk = static_cast<size_t>(service->CacheReuseMinChunk());
+                    size_t headC = lcp;
+                    size_t headP = lcp;
+                    size_t shiftedPrefix = lcp;
+                    bool anyShift = false;
+                    bool aborted = false;
+                    while (headC < oldTokens->size() && headP < prepared.promptIds.size()) {
+                        size_t match = 0;
+                        while (headC + match < oldTokens->size() &&
+                               headP + match < prepared.promptIds.size() &&
+                               (*oldTokens)[headC + match] == prepared.promptIds[headP + match]) {
+                            ++match;
+                        }
+                        if (match >= minChunk) {
+                            try {
+                                const auto shifted = session->ShiftKvRange(
+                                    static_cast<uint32_t>(headC), static_cast<uint32_t>(match),
+                                    static_cast<uint32_t>(headP), budget);
+                                if (!shifted.contextLength ||
+                                    *shifted.contextLength != cachedLen) {
+                                    aborted = true;
+                                    break;
+                                }
+                            } catch (const host::InferenceClientError& shiftErr) {
+                                if (prefix_diag_enabled()) {
+                                    AILA_LOG_WARN("[PfxDiag] kv_shift failed src=%zu n=%zu dst=%zu: %s",
+                                        headC, match, headP, shiftErr.what());
+                                }
+                                aborted = true;
+                                break;
+                            }
+                            anyShift = true;
+                            headC += match;
+                            headP += match;
+                            shiftedPrefix = headP;
+                        } else {
+                            ++headC;
+                        }
+                    }
+                    if (aborted && anyShift) {
+                        try { session->Reset(budget); } catch (...) {}
+                        effectiveLcp = 0;
+                    } else if (!aborted) {
+                        effectiveLcp = shiftedPrefix;
+                    }
+                    if (prefix_diag_enabled() && (anyShift || effectiveLcp != lcp)) {
+                        AILA_LOG_WARN("[PfxDiag] cache_reuse lcp=%zu effective=%zu min_chunk=%zu shifted=%d aborted=%d",
+                            lcp, effectiveLcp, minChunk, anyShift ? 1 : 0, aborted ? 1 : 0);
+                    }
+                }
+                if (effectiveLcp == 0) {
                     if (preservePendingVision) (void)session->Truncate(0, budget);
                     else session->Reset(budget);
                     cachedPromptTokens = 0;
                     truncRestored = 0;
-                } else if (lcp == cachedLen) {
-                    cachedPromptTokens = lcp;
-                    truncRestored = lcp;
+                } else if (effectiveLcp == cachedLen) {
+                    cachedPromptTokens = effectiveLcp;
+                    truncRestored = effectiveLcp;
                 } else {
                     size_t restored = 0;
                     try {
-                        const auto truncated = session->Truncate(static_cast<uint32_t>(lcp), budget);
-                        if (truncated.contextLength && *truncated.contextLength <= lcp) {
+                        const auto truncated = session->Truncate(static_cast<uint32_t>(effectiveLcp), budget);
+                        if (truncated.contextLength && *truncated.contextLength <= effectiveLcp) {
                             restored = *truncated.contextLength;
                         } else {
                             if (preservePendingVision) (void)session->Truncate(0, budget);
@@ -1123,14 +1197,14 @@ void RequestRun::Execute() noexcept {
                         // Backends with bounded sliding-window rings reject deep non-zero
                         // rewinds with InvalidArgument and require Reset() to re-prefill.
                         AILA_LOG_WARN("[PfxDiag] truncate(%zu) rejected (%s); resetting session",
-                                      lcp, truncErr.what());
+                                      effectiveLcp, truncErr.what());
                         if (preservePendingVision) (void)session->Truncate(0, budget);
                         else session->Reset(budget);
                         restored = 0;
                     }
                     if (prefix_diag_enabled()) {
                         AILA_LOG_WARN("[PfxDiag] truncate cached_len=%zu lcp=%zu restored=%zu",
-                            cachedLen, lcp, restored);
+                            cachedLen, effectiveLcp, restored);
                     }
                     cachedPromptTokens = restored;
                     truncRestored = restored;
@@ -1511,12 +1585,24 @@ void RequestRun::Execute() noexcept {
                     }
                     const bool l1FullReuse = session && acquired.cachedTokens > 0 &&
                         acquired.commonPrefix >= acquired.cachedTokens;
+                    // Slot attach: keep a copy of a fully reused GPU session in the
+                    // shared prefix store so other slots/workers can attach to the
+                    // same prefix instead of re-prefilling it.
+                    if (service->SlotAttachEnabled() && smartCacheAllowed && l1FullReuse && session &&
+                        !acquired.cachedTokenIds.empty() &&
+                        acquired.cachedImageSpans.empty() &&
+                        !service->Pool().HasCachedStateForTokens(*boundWorkerIndex, acquired.cachedTokenIds)) {
+                        (void)service->Pool().SpillSessionState(
+                            *boundWorkerIndex, session, acquired.cachedTokenIds,
+                            acquired.cachedImageSpans,
+                            std::min(budget, std::chrono::milliseconds(30000)));
+                    }
                     bool smartRestored = false;
                     std::optional<SmartCacheMatch> smartRestoreMatch;
                     if (smartCacheAllowed && !l1FullReuse) {
                         const size_t minRestoreLcp = session ? acquired.commonPrefix + 1 : 0;
                         auto match = service->Pool().FindAndTakeCachedState(
-                            *boundWorkerIndex, prepared.promptIds, {}, minRestoreLcp);
+                            *boundWorkerIndex, prepared.promptIds, {}, minRestoreLcp, service->SlotAttachEnabled());
                         if (match) {
                             if (!session) {
                                 session = acquired.model->CreateSession(budget);
@@ -1568,8 +1654,10 @@ void RequestRun::Execute() noexcept {
                         session = acquired.model->CreateSession(budget);
                     } else if (!hasVisionRequest || visionMetaAllCached) {
                         if (!smartRestored) SetSessionLocked(acquired.locked);
-                        alignSessionPrefix(acquired.cachedTokens, acquired.commonPrefix, false, budget);
-                        if (smartRestored && smartRestoreMatch && cachedPromptTokens == 0) {
+                        alignSessionPrefix(acquired.cachedTokens, acquired.commonPrefix, false, budget,
+                                           &acquired.cachedTokenIds, !hasVisionRequest);
+                        if (smartRestored && smartRestoreMatch && cachedPromptTokens == 0 &&
+                            !service->SlotAttachEnabled()) {
                             // Partial restore had no usable recurrent snapshot to
                             // land on; keep the blob for future full-prefix hits.
                             service->Pool().ReinsertCachedState(*smartRestoreMatch);
@@ -1931,6 +2019,10 @@ RequestRunner::RequestRunner(ServerOptions options, uint32_t maxNewTokensCeiling
     if (options_.configFile.empty()) {
         options_.configFile = DefaultConfigPath();
     }
+    slotAttach_ = aila::env::read_flag("AILA_SERVER_SLOT_ATTACH", false);
+    turnCheckpoint_ = aila::env::read_flag("AILA_TURN_CHECKPOINT", false);
+    cacheReuseMinChunk_ = std::max(0, aila::env::read_int("AILA_SERVER_CACHE_REUSE", 0));
+    workerPool_.ConfigureSlotAttach(slotAttach_);
     {
         SmartCacheConfig sc;
         const bool hasLlm = !options_.modelDirectory.empty();

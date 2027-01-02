@@ -27,6 +27,7 @@ enum class Method {
     RequestSubmit, RequestCancel, RequestQuery, RequestAck, HandleRelease,
     WorkerShutdown,
     SessionReset, SessionTruncate,
+    SessionCheckpoint, SessionKvShift,
     WorkerSetLogLevel,
     WorkerMemoryQuery,
     SessionVisionEncode, SessionVisionApply,
@@ -306,6 +307,9 @@ struct Command {
     std::optional<AllocationLimits> allocationLimits;
     uint64_t sessionId = 0;
     uint32_t contextLength = 0; // session.truncate target; reply may restore an earlier checkpoint.
+    uint32_t kvSrcStart = 0;    // session.kv_shift source token position.
+    uint32_t kvCount = 0;       // session.kv_shift token count.
+    uint32_t kvDstStart = 0;    // session.kv_shift destination token position.
     std::vector<std::string> imagePaths; // Optional vision_chat_v1: session.vision_encode input paths.
     std::string transferKey; // Optional session_state_transfer_v1: named shared memory key.
     uint64_t transferBytes = 0; // Optional session_state_transfer_v1: shared memory payload size.
