@@ -217,7 +217,9 @@ In addition to bitsandbytes NF4, `Qwen4ExpBnb4Backend` natively loads **Apple ML
 
 ---
 
-## 9. Compressed-Tensors AWQ W4A16 Support (`Qwen4-35B-A3B-AWQ-W4A16`)
+## 9. Compressed-Tensors AWQ W4A16 Support (`kfcVme50/Qwen4-35B-A3B-AWQ-W4A16`)
+
+Source checkpoint: [`kfcVme50/Qwen4-35B-A3B-AWQ-W4A16`](https://modelscope.cn/models/kfcVme50/Qwen4-35B-A3B-AWQ-W4A16) (ModelScope).
 
 `Qwen4ExpBnb4Backend` also loads **`compressed-tensors` `pack-quantized` AWQ W4A16** checkpoints whose routed expert projections are symmetric INT4 with `group_size=128`: `config.json` must carry `quantization_config.quant_method="compressed-tensors"`, `format="pack-quantized"`, and `config_groups.<g>.weights = {num_bits: 4, group_size: 128, symmetric: true, type: "int", strategy: "group", dynamic: false}`. Only exact Qwen4Exp 35B/80B hybrid specs are accepted.
 
@@ -233,7 +235,9 @@ In addition to bitsandbytes NF4, `Qwen4ExpBnb4Backend` natively loads **Apple ML
 
 ---
 
-## 10. Mixed-Precision MLX oQ4e Support (`Qwen4-35B-A3B-oQ4e-mtp`)
+## 10. Mixed-Precision MLX oQ4e Support (`mlx-community/Qwen4-35B-A3B-oQ4e-mtp`)
+
+Source checkpoint: [`mlx-community/Qwen4-35B-A3B-oQ4e-mtp`](https://modelscope.cn/models/mlx-community/Qwen4-35B-A3B-oQ4e-mtp) (ModelScope).
 
 `Qwen4ExpBnb4Backend` natively loads **mixed per-tensor Apple MLX affine** checkpoints produced by oMLX/oQ (`config.json` top-level `quantization` with default `{bits, group_size, mode: "affine"}` plus per-tensor overrides). Only exact Qwen4Exp 35B/80B hybrid specs are accepted; other model families continue to require uniform MLX quantization.
 
